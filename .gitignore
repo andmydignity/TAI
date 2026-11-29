@@ -1,0 +1,18 @@
+# Büyük veri ve model ağırlıkları
+data/
+legacy/
+*.pt
+*.pth
+*.bin
+*.safetensors
+
+# Python / Paketleme artıkları
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+build/
+dist/
+*.egg-info/

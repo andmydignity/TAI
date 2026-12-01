@@ -207,6 +207,12 @@ Triton'da birleşik `triton_causal_ema_scan` (adjoint backward ile), JAX'ta $O(\
   - `HeadWiseGatedAttention` ve `jax_head_wise_gated_attention` içine `n_kv_heads: Optional[int] = None` (varsayılan `n_heads` → geriye %100 uyumlu MHA; `n_heads >= 8` büyük ölçeklerde `4:1 GQA`) eklenecek (`F.scaled_dot_product_attention(..., enable_gqa=True)`, `flex_attention(..., enable_gqa=True)` ve `jax.nn.dot_product_attention` sıfır-kopya GQA + KV-Cache küçültme).
 - [ ] **2-Stage CUDA Graph Streaming & Büyük Ölçek 2-Stage Optimizasyonu (PyTorch & JAX):**
   - Şu an 1-Stage için çalışan 3-aşamalı CUDA Graph streaming (`g_enc`, `g_inner`, `g_dec`), `2-Stage` (`target_ratios=(3.0, 4.0)`) için rekürsif 5-aşamalı CUDA Graph'a (`g_enc1`, `g_enc2`, `g_inner`, `g_dec2`, `g_dec1`) genişletilecek ve JAX tarafındaki 2-Stage eğitim/streaming büyük ölçekte (`32K–256K` bağlam) doğrulanacak.
+- [ ] **Büyük Ölçek (`300M–2B`, `32K–256K` Bağlam) Stabilite & Kapasite Yükseltmeleri:**
+  - **QK-RMSNorm:** Attention logit patlamasını önlemek için `HeadWiseGatedAttention` içinde Q ve K'ye hafif `RMSNorm` (opsiyonel/büyük ölçekte varsayılan).
+  - **Konfigüre Edilebilir `rope_theta` (`10K → 500K/1M`) & YaRN:** `64K–256K` bağlamda uzun menzilli hatırlama için RoPE taban frekansı ölçekleme.
+  - **Konfigüre Edilebilir `swa_window` (`32 → 128–256`) & `GlobalBackbone` Derinliği:** `Core` katman/tur sayısı ve gerekirse `2 → 4` Global Attention seçeneği.
+  - **MoE `bias_lr` Cooldown:** Uzun eğitimlerin son `%10`'unda `bias_lr: 0.005 → 0.0` indirilerek uzman sınırlarının sabitlenmesi.
+  - **Blok-Seviyesi Activation Checkpointing & Çoklu-Cihaz Sharding:** `LocalConvBlock` / `LoopedCoreBlock` başına `remat` (`--grad-checkpoint`) + çoklu TPU/GPU için JAX `shard_map` / PyTorch FSDP2.
 - [ ] **Multimodal Enjeksiyon (`prefix_embeds` → `GlobalBackbone`):**
   - `GlobalBackbone` girişine opsiyonel `prefix_embeds: (B, P_mm, d_global)` desteği eklenerek byte-level `LocalEncoder`'ı hiç yormadan doğrudan semantik chunk düzeyine görsel/ses token'ları enjekte edilecek.
   - Dondurulmuş hazır bir encoder (**Görüntü:** `SigLIP` / `MobileCLIP`; **Ses:** `Whisper-tiny` encoder) + hafif 2-katmanlı MLP projektör (`d_enc → d_global`, `~0.5M` param) ile iki aşamalı hizalama:

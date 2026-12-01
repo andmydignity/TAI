@@ -198,4 +198,8 @@ Autoregressive byte üretiminde her yeni gelen byte için:
   - Dondurulmuş hazır bir encoder (**Görüntü:** `SigLIP` / `MobileCLIP`; **Ses:** `Whisper-tiny` encoder) + hafif 2-katmanlı MLP projektör (`d_enc → d_global`, `~0.5M` param) ile iki aşamalı hizalama:
     1. **Stage-1 (Projektör Hizalama):** Encoder ve `TAI-SLM v2` dondurulur, yalnızca MLP köprü açık HF streaming setleriyle (`LLaVA-Pretrain`, `the_cauldron`, `pixmo-cap`, `librispeech_asr` / `common_voice` / `fleurs`) hizalanır.
     2. **Stage-2 (Uçtan Uca İnce Ayar):** `TAI-SLM v2` açılarak VQA / captioning / ASR ince ayarı yapılır.
+- [ ] **`llama.cpp` Fork & GGUF Dağıtımı (Büyük Ölçek — ör. `1.8B-A0.4B`):**
+  - `convert_tai_to_gguf.py` (`vocab=256` ham byte + `Q4_K`/`MXFP4` kuantizasyon) ve `LLM_ARCH_TAI_SLM_V2` desteği.
+  - `llama_memory_hybrid` (ShortConv + EMA + `prev_k` recurrent state + SWA/Full KV Cache) ve `b_t == 0` olay-güdümlü `GlobalBackbone` atlamalı 2-aşamalı prefill / 3-aşamalı decode (`llama-cli`, `llama-server`, Ollama uyumu).
+
 

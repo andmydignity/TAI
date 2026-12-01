@@ -221,3 +221,5 @@ Triton'da birleşik `triton_causal_ema_scan` (adjoint backward ile), JAX'ta $O(\
 - [ ] **`llama.cpp` Fork & GGUF Dağıtımı (Büyük Ölçek — ör. `1.8B-A0.4B`):**
   - `convert_tai_to_gguf.py` (`vocab=256` ham byte + `Q4_K`/`MXFP4` kuantizasyon) ve `LLM_ARCH_TAI_SLM_V2` desteği.
   - `llama_memory_hybrid` (ShortConv + EMA + `prev_k` recurrent state + SWA/Full KV Cache) ve `b_t == 0` olay-güdümlü `GlobalBackbone` atlamalı 2-aşamalı prefill / 3-aşamalı decode (`llama-cli`, `llama-server`, Ollama uyumu).
+- [ ] **Deneysel: NoPE KV-Cache Habituation / Merging ("Gına" Mekanizması):**
+  - `Prelude` / `Postlude` Global KV-Cache'inin `%50` RoPE'suz (NoPE) anahtar yarısında yüksek kosinüs benzerlikli (`cos > τ`) tekrarlayan chunk'ları yeni slot açmadan EMA/ağırlıklı ortalama ile birleştirme ve tekrar sönümlemesi (anti-dilution, uzun bağlam belleği sıkıştırma ve CoT düşünme döngülerini kırma deneyi).

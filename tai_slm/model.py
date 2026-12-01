@@ -195,6 +195,102 @@ class HeadWiseGatedAttention(nn.Module):
         out = (out * gate).transpose(1, 2).contiguous().view(B, S, D)
         return self.proj(out)
 
+    def _get_rope(self, start: int, length: int, device, dtype):
+        end = start + length
+        if end <= self.rope_cos.size(2):
+            cos = self.rope_cos[:, :, start:end, :]
+            sin = self.rope_sin[:, :, start:end, :]
+        else:
+            cos_all, sin_all = build_rope_cache(end, self.head_dim, device=device)
+            cos = cos_all[:, :, start:end, :]
+            sin = sin_all[:, :, start:end, :]
+        return cos.to(device=device, dtype=dtype), sin.to(device=device, dtype=dtype)
+
+    @torch.no_grad()
+    def prefill_with_cache(self, x: torch.Tensor, max_cache_len: int = None):
+        B, S, D = x.shape
+        qkv = self.qkv(x).view(B, S, 3, self.n_heads, self.head_dim)
+        q, k, v = qkv.unbind(dim=2)
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+
+        cos, sin = self._get_rope(0, S, x.device, x.dtype)
+        q = apply_rotary_emb(q, cos, sin, partial_ratio=self.partial_ratio)
+        k = apply_rotary_emb(k, cos, sin, partial_ratio=self.partial_ratio)
+
+        if self.window_size is not None:
+            W = self.window_size
+            if self.swa_mask is not None and S <= self.swa_mask.size(0):
+                mask = self.swa_mask[:S, :S]
+            else:
+                idx = torch.arange(S, device=x.device)
+                diff = idx[:, None] - idx[None, :]
+                mask = (diff >= 0) & (diff < W)
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+
+            k_win = torch.empty((B, self.n_heads, W, self.head_dim), device=x.device, dtype=x.dtype)
+            v_win = torch.empty_like(k_win)
+            start = max(0, S - W)
+            slots = torch.arange(start, S, device=x.device) % W
+            k_win[:, :, slots, :] = k[:, :, start:S, :]
+            v_win[:, :, slots, :] = v[:, :, start:S, :]
+            cache = {"type": "swa", "k": k_win, "v": v_win, "pos": S, "W": W}
+        else:
+            out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            cap = max(S, max_cache_len or self.rope_cos.size(2))
+            k_buf = torch.empty((B, self.n_heads, cap, self.head_dim), device=x.device, dtype=x.dtype)
+            v_buf = torch.empty_like(k_buf)
+            k_buf[:, :, :S, :] = k
+            v_buf[:, :, :S, :] = v
+            cache = {"type": "global", "k": k_buf, "v": v_buf, "pos": S}
+
+        gate = torch.sigmoid(self.head_gate(x).float()).to(x.dtype).transpose(1, 2).unsqueeze(-1)
+        out = (out * gate).transpose(1, 2).contiguous().view(B, S, D)
+        return self.proj(out), cache
+
+    @torch.no_grad()
+    def step_with_cache(self, x: torch.Tensor, cache: dict) -> torch.Tensor:
+        B, S, D = x.shape
+        pos = cache["pos"]
+        qkv = self.qkv(x).view(B, S, 3, self.n_heads, self.head_dim)
+        q, k, v = qkv.unbind(dim=2)
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+
+        cos, sin = self._get_rope(pos, S, x.device, x.dtype)
+        q = apply_rotary_emb(q, cos, sin, partial_ratio=self.partial_ratio)
+        k = apply_rotary_emb(k, cos, sin, partial_ratio=self.partial_ratio)
+
+        if cache["type"] == "swa":
+            W = cache["W"]
+            slot = pos % W
+            cache["k"][:, :, slot : slot + 1, :] = k
+            cache["v"][:, :, slot : slot + 1, :] = v
+            new_pos = pos + 1
+            cache["pos"] = new_pos
+            valid_len = min(new_pos, W)
+            out = F.scaled_dot_product_attention(
+                q, cache["k"][:, :, :valid_len, :], cache["v"][:, :, :valid_len, :], is_causal=False
+            )
+        else:
+            if pos >= cache["k"].size(2):
+                new_cap = max(pos + 1, cache["k"].size(2) * 2)
+                new_k = torch.empty((B, self.n_heads, new_cap, self.head_dim), device=x.device, dtype=x.dtype)
+                new_v = torch.empty_like(new_k)
+                new_k[:, :, :pos, :] = cache["k"][:, :, :pos, :]
+                new_v[:, :, :pos, :] = cache["v"][:, :, :pos, :]
+                cache["k"] = new_k
+                cache["v"] = new_v
+            cache["k"][:, :, pos : pos + 1, :] = k
+            cache["v"][:, :, pos : pos + 1, :] = v
+            new_pos = pos + 1
+            cache["pos"] = new_pos
+            out = F.scaled_dot_product_attention(
+                q, cache["k"][:, :, :new_pos, :], cache["v"][:, :, :new_pos, :], is_causal=False
+            )
+
+        gate = torch.sigmoid(self.head_gate(x).float()).to(x.dtype).transpose(1, 2).unsqueeze(-1)
+        out = (out * gate).transpose(1, 2).contiguous().view(B, S, D)
+        return self.proj(out)
+
 
 # =========================================================
 # 4. Triton Fused Gated ShortConv Katmanı (k=7, Causal, Cache'siz!)
@@ -210,6 +306,36 @@ class GatedShortConvLayer(nn.Module):
         v, gate = self.in_proj(x).chunk(2, dim=-1)
         y = triton_gated_shortconv(v, gate, self.conv_w)
         return self.out_proj(y)
+
+    @torch.no_grad()
+    def prefill_with_state(self, x: torch.Tensor):
+        v, gate = self.in_proj(x).chunk(2, dim=-1)
+        y = triton_gated_shortconv(v, gate, self.conv_w)
+        out = self.out_proj(y)
+        B, S, D = v.shape
+        hist_len = self.conv_w.size(1) - 1
+        if hist_len <= 0:
+            hist = v.new_zeros((B, 0, D))
+        elif S >= hist_len:
+            hist = v[:, -hist_len:, :].contiguous()
+        else:
+            pad = v.new_zeros((B, hist_len - S, D))
+            hist = torch.cat([pad, v], dim=1)
+        return out, hist
+
+    @torch.no_grad()
+    def step_with_state(self, x: torch.Tensor, hist: torch.Tensor):
+        v, gate = self.in_proj(x).chunk(2, dim=-1)
+        if hist.size(1) > 0:
+            window = torch.cat([hist, v], dim=1)
+            new_hist = window[:, 1:, :]
+        else:
+            window = v
+            new_hist = hist
+        w_rev = self.conv_w.flip(1).transpose(0, 1).float().unsqueeze(0)
+        acc = (window.float() * w_rev).sum(dim=1, keepdim=True)
+        y = (acc * F.silu(gate.float())).to(x.dtype)
+        return self.out_proj(y), new_hist
 
 
 # =========================================================
@@ -309,7 +435,8 @@ class HierarchicalLoopedMoE(nn.Module):
         topk_w = (topk_w / (topk_w.sum(dim=-1, keepdim=True) + 1e-8)).to(x.dtype)
         return topk_ids, topk_w, sel_probs.detach()
 
-    def forward(self, x: torch.Tensor, step_emb: torch.Tensor, prev_probs: torch.Tensor = None):
+    def forward(self, x: torch.Tensor, step_emb: torch.Tensor, prev_probs: torch.Tensor = None,
+                valid_mask: torch.Tensor = None):
         B, S, D = x.shape
 
         # Çift CUDA Stream: Shared Manager (Tensor Core) || Router Hazırlığı (CUDA Core)
@@ -328,10 +455,16 @@ class HierarchicalLoopedMoE(nn.Module):
         if self.training:
             with torch.no_grad():
                 flat_ids = topk_ids.reshape(-1)
-                ones = torch.ones(flat_ids.numel(), device=x.device, dtype=torch.float32)
                 counts = torch.zeros(self.num_experts, device=x.device, dtype=torch.float32)
-                counts.scatter_add_(0, flat_ids, ones)
-                self._accum_load.add_(counts / (B * S))
+                if valid_mask is not None:
+                    weights = valid_mask.unsqueeze(-1).expand(B, S, self.top_k).reshape(-1).float()
+                    denom = valid_mask.float().sum().clamp(min=1.0)
+                    counts.scatter_add_(0, flat_ids, weights)
+                    self._accum_load.add_(counts / denom)
+                else:
+                    ones = torch.ones(flat_ids.numel(), device=x.device, dtype=torch.float32)
+                    counts.scatter_add_(0, flat_ids, ones)
+                    self._accum_load.add_(counts / (B * S))
                 self._accum_steps += 1
 
         # FP4 QAD aktifse uzman ağırlıklarına da Triton E2M1 uygula
@@ -348,6 +481,25 @@ class HierarchicalLoopedMoE(nn.Module):
         )
         routed_out = routed_flat.view(B, S, D)
 
+        return shared_out + self.expert_gate * routed_out, cur_probs
+
+    @torch.no_grad()
+    def step_single(self, x: torch.Tensor, step_emb: torch.Tensor, prev_probs: torch.Tensor = None):
+        """B=1, S=1 streaming adımı: yalnızca seçilen Top-2 uzmanı bellekten okur ve çalıştırır."""
+        assert x.size(0) == 1 and x.size(1) == 1
+        shared_out = self.shared_manager(x)
+        topk_ids, topk_w, cur_probs = self._compute_routing(x, step_emb, prev_probs)
+        ids = topk_ids[0, 0]
+        tw = topk_w[0, 0]
+        W1_sel = self.W1[ids]
+        W2_sel = self.W2[ids]
+        if self.fp4_qad:
+            W1_sel = triton_fp4_fakequant(W1_sel)
+            W2_sel = triton_fp4_fakequant(W2_sel)
+        x_exp = x[0].unsqueeze(0).expand(self.top_k, 1, self.d_model)
+        h_exp = F.silu(torch.bmm(x_exp, W1_sel))
+        y_exp = torch.bmm(h_exp, W2_sel).squeeze(1)
+        routed_out = (y_exp * tw.unsqueeze(-1)).sum(dim=0).view(1, 1, self.d_model)
         return shared_out + self.expert_gate * routed_out, cur_probs
 
 
@@ -367,6 +519,20 @@ class GlobalSandwichBlock(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x + self.post_norm1(self.attn(self.pre_norm1(x)))
+        x = x + self.post_norm2(self.ffn(self.pre_norm2(x)))
+        return x
+
+    @torch.no_grad()
+    def prefill_with_cache(self, x: torch.Tensor, max_cache_len: int = None):
+        attn_out, kv = self.attn.prefill_with_cache(self.pre_norm1(x), max_cache_len=max_cache_len)
+        x = x + self.post_norm1(attn_out)
+        x = x + self.post_norm2(self.ffn(self.pre_norm2(x)))
+        return x, kv
+
+    @torch.no_grad()
+    def step_with_cache(self, x: torch.Tensor, kv: dict) -> torch.Tensor:
+        attn_out = self.attn.step_with_cache(self.pre_norm1(x), kv)
+        x = x + self.post_norm1(attn_out)
         x = x + self.post_norm2(self.ffn(self.pre_norm2(x)))
         return x
 
@@ -406,7 +572,8 @@ class LoopedCoreBlock(nn.Module):
         self.cross_pass_gate = QADLinear(d_model * 2, d_model, bias=False)
 
     def forward(self, x: torch.Tensor, step_emb: torch.Tensor,
-                prev_state: torch.Tensor = None, prev_probs: torch.Tensor = None):
+                prev_state: torch.Tensor = None, prev_probs: torch.Tensor = None,
+                valid_mask: torch.Tensor = None):
         if prev_state is not None:
             g_msg = torch.sigmoid(self.cross_pass_gate(torch.cat([x, prev_state], dim=-1)).float()).to(x.dtype)
             x = x + 0.25 * g_msg * prev_state
@@ -415,7 +582,43 @@ class LoopedCoreBlock(nn.Module):
         x = x + self.n_c2_out(self.conv2(self.n_c2_in(x)))
         x = x + self.n_swa_out(self.swa(self.n_swa_in(x)))
 
-        moe_out, cur_probs = self.moe(self.n_moe_in(x), step_emb, prev_probs=prev_probs)
+        moe_out, cur_probs = self.moe(self.n_moe_in(x), step_emb, prev_probs=prev_probs, valid_mask=valid_mask)
+        x = x + self.n_moe_out(moe_out)
+        return x, cur_probs
+
+    @torch.no_grad()
+    def prefill_with_cache(self, x: torch.Tensor, step_emb: torch.Tensor,
+                           prev_state: torch.Tensor = None, prev_probs: torch.Tensor = None):
+        if prev_state is not None:
+            g_msg = torch.sigmoid(self.cross_pass_gate(torch.cat([x, prev_state], dim=-1)).float()).to(x.dtype)
+            x = x + 0.25 * g_msg * prev_state
+
+        c1, h1 = self.conv1.prefill_with_state(self.n_c1_in(x + step_emb))
+        x = x + self.n_c1_out(c1)
+        c2, h2 = self.conv2.prefill_with_state(self.n_c2_in(x))
+        x = x + self.n_c2_out(c2)
+        sa, swa_kv = self.swa.prefill_with_cache(self.n_swa_in(x))
+        x = x + self.n_swa_out(sa)
+
+        moe_out, cur_probs = self.moe(self.n_moe_in(x), step_emb, prev_probs=prev_probs, valid_mask=None)
+        x = x + self.n_moe_out(moe_out)
+        return x, cur_probs, {"conv1": h1, "conv2": h2, "swa": swa_kv}
+
+    @torch.no_grad()
+    def step_with_cache(self, x: torch.Tensor, step_emb: torch.Tensor, loop_cache: dict,
+                        prev_state: torch.Tensor = None, prev_probs: torch.Tensor = None):
+        if prev_state is not None:
+            g_msg = torch.sigmoid(self.cross_pass_gate(torch.cat([x, prev_state], dim=-1)).float()).to(x.dtype)
+            x = x + 0.25 * g_msg * prev_state
+
+        c1, loop_cache["conv1"] = self.conv1.step_with_state(self.n_c1_in(x + step_emb), loop_cache["conv1"])
+        x = x + self.n_c1_out(c1)
+        c2, loop_cache["conv2"] = self.conv2.step_with_state(self.n_c2_in(x), loop_cache["conv2"])
+        x = x + self.n_c2_out(c2)
+        sa = self.swa.step_with_cache(self.n_swa_in(x), loop_cache["swa"])
+        x = x + self.n_swa_out(sa)
+
+        moe_out, cur_probs = self.moe.step_single(self.n_moe_in(x), step_emb, prev_probs=prev_probs)
         x = x + self.n_moe_out(moe_out)
         return x, cur_probs
 

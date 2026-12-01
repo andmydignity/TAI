@@ -11,6 +11,7 @@ if REPO_ROOT not in sys.path:
 from tai_slm import (
     triton_sparse_moe,
     triton_gated_shortconv,
+    triton_causal_ema_scan,
     triton_fp4_fakequant,
     BF16SRAdamW,
 )
@@ -176,10 +177,62 @@ def test_sparse_moe():
     print(f"  Detach OK (X.grad=None) | Infer(FUSE=3) err={inf_err:.1e} ({ms_inf:.2f}ms) | Full Bwd: {ms_full:.2f}ms | Detach Bwd: {ms_det:.2f}ms\n")
 
 
+# =========================================================
+# 5. Test: Triton Causal EMA Scan (H-Net Smoothing, Fwd + Bwd)
+# =========================================================
+def test_causal_ema_scan():
+    print("=== 5. TEST: Triton Causal EMA Smoothing Scan (Fwd + Bwd) ===")
+    B, M, D = 16, 192, 256
+    x0 = torch.randn(B, M, D, device=device, dtype=torch.float32)
+    p0 = torch.rand(B, M, device=device, dtype=torch.float32) * 0.8 + 0.1
+    dout = torch.randn(B, M, D, device=device, dtype=torch.float32)
+
+    def ref_fn(x, p):
+        outs = [x[:, 0, :]]
+        cur = x[:, 0, :]
+        for m in range(1, M):
+            pm = p[:, m].unsqueeze(-1)
+            cur = pm * x[:, m, :] + (1.0 - pm) * cur
+            outs.append(cur)
+        return torch.stack(outs, dim=1)
+
+    xr, pr = x0.clone().requires_grad_(True), p0.clone().requires_grad_(True)
+    yr = ref_fn(xr, pr)
+    yr.backward(dout)
+
+    xt, pt = x0.clone().requires_grad_(True), p0.clone().requires_grad_(True)
+    yt = triton_causal_ema_scan(xt, pt)
+    yt.backward(dout)
+
+    err_y = (yr - yt).abs().max().item()
+    err_dx = (xr.grad - xt.grad).abs().max().item()
+    err_dp = (pr.grad - pt.grad).abs().max().item()
+    dp0_max = pt.grad[:, 0].abs().max().item()
+    print(f"  Fwd Y max_err={err_y:.2e} | dX max_err={err_dx:.2e} | dP max_err={err_dp:.2e} | dP[:,0]={dp0_max:.1e}")
+    assert err_y < 1e-4 and err_dx < 1e-4 and err_dp < 1e-4 and dp0_max == 0.0
+
+    xb = torch.randn(24, 192, 256, device=device, dtype=torch.bfloat16)
+    pb = torch.rand(24, 192, device=device, dtype=torch.float32) * 0.8 + 0.1
+    dyb = torch.randn_like(xb)
+
+    def run_ref():
+        x, p = xb.detach().requires_grad_(True), pb.detach().requires_grad_(True)
+        ref_fn(x.float(), p).to(xb.dtype).backward(dyb)
+
+    def run_tri():
+        x, p = xb.detach().requires_grad_(True), pb.detach().requires_grad_(True)
+        triton_causal_ema_scan(x, p).backward(dyb)
+
+    ms_ref = bench(run_ref)
+    ms_tri = bench(run_tri)
+    print(f"  BF16 Fwd+Bwd Hız: PyTorch={ms_ref:.2f}ms | Triton={ms_tri:.2f}ms ({ms_ref/ms_tri:.2f}x)\n")
+
+
 if __name__ == "__main__":
     print(f"GPU: {torch.cuda.get_device_name(0)}\n")
     test_gated_shortconv()
     test_fp4_fakequant()
     test_bf16_stochastic_rounding()
     test_sparse_moe()
+    test_causal_ema_scan()
     print("TÜM TRITON KERNEL TESTLERİ BAŞARIYLA GEÇTİ!")

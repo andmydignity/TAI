@@ -359,6 +359,19 @@ class TritonSparseMoEFunction(torch.autograd.Function):
 
 
 def triton_sparse_moe(X, W1, W2, topk_ids, topk_weights, detach_input=True):
+    if not X.is_cuda:
+        N, D = X.shape
+        E = W1.shape[0]
+        K = topk_ids.shape[1]
+        Xin = X.detach() if detach_input else X
+        out_slots = X.new_zeros((N, K, D))
+        for k in range(K):
+            for e in range(E):
+                mask = topk_ids[:, k] == e
+                if mask.any():
+                    h = torch.nn.functional.silu(Xin[mask] @ W1[e])
+                    out_slots[mask, k] = h @ W2[e]
+        return (out_slots * topk_weights.unsqueeze(-1)).sum(dim=1)
     # Inference / no_grad modunda autograd grafiği ve z1 VRAM'i hiç ayrılmaz (FUSE_MODE=3)!
     if not torch.is_grad_enabled() or not any(t.requires_grad for t in (X, W1, W2, topk_weights)):
         N, D = X.shape
@@ -408,7 +421,7 @@ def triton_sparse_moe(X, W1, W2, topk_ids, topk_weights, detach_input=True):
         triton.Config({"BLOCK_S": 32, "BLOCK_D": 128}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_S": 64, "BLOCK_D": 128}, num_warps=8, num_stages=3),
     ],
-    key=["S", "D", "K_SIZE"],
+    key=["D", "K_SIZE"],
 )
 @triton.jit
 def gated_shortconv_fwd_kernel(
@@ -455,7 +468,7 @@ def gated_shortconv_fwd_kernel(
         triton.Config({"BLOCK_S": 32, "BLOCK_D": 128}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_S": 64, "BLOCK_D": 128}, num_warps=8, num_stages=3),
     ],
-    key=["S", "D", "K_SIZE"],
+    key=["D", "K_SIZE"],
 )
 @triton.jit
 def gated_shortconv_bwd_dconv_dgate_recomp_kernel(
@@ -509,7 +522,7 @@ def gated_shortconv_bwd_dconv_dgate_recomp_kernel(
         triton.Config({"BLOCK_S": 32, "BLOCK_D": 128}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_S": 64, "BLOCK_D": 128}, num_warps=8, num_stages=3),
     ],
-    key=["S", "D", "K_SIZE"],
+    key=["D", "K_SIZE"],
 )
 @triton.jit
 def gated_shortconv_bwd_dx_kernel(
@@ -551,7 +564,7 @@ def gated_shortconv_bwd_dx_kernel(
         triton.Config({"BLOCK_S": 64, "BLOCK_D": 64}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_S": 64, "BLOCK_D": 128}, num_warps=8, num_stages=2),
     ],
-    key=["S", "D"],
+    key=["D"],
 )
 @triton.jit
 def gated_shortconv_bwd_dw_kernel(
@@ -651,7 +664,185 @@ class TritonGatedShortConvFunction(torch.autograd.Function):
 
 
 def triton_gated_shortconv(x, gate, w):
+    if not x.is_cuda:
+        K = w.size(1)
+        x_pad = torch.nn.functional.pad(x.float().transpose(1, 2), (K - 1, 0))
+        c = torch.nn.functional.conv1d(x_pad, w.float().flip(1).unsqueeze(1), groups=x.size(2)).transpose(1, 2)
+        return (c * torch.nn.functional.silu(gate.float())).to(x.dtype)
     return TritonGatedShortConvFunction.apply(x, gate, w)
+
+
+# =========================================================
+# 2b. TRITON KERNELS: H-Net Causal EMA Smoothing Scan (Autotuned)
+#     - Fwd: o_bar[0] = o[0], o_bar[m] = P[m]*o[m] + (1-P[m])*o_bar[m-1] (FP32)
+#     - Bwd: Adjoint r[m] = dOut[m] + (1-P[m+1])*r[m+1], dX[0]=r[0], dP[0]=0
+# =========================================================
+@triton.autotune(
+    configs=[
+        triton.Config({"BLOCK_D": 32}, num_warps=2),
+        triton.Config({"BLOCK_D": 64}, num_warps=4),
+        triton.Config({"BLOCK_D": 128}, num_warps=4),
+        triton.Config({"BLOCK_D": 256}, num_warps=8),
+    ],
+    key=["D"],
+)
+@triton.jit
+def causal_ema_scan_fwd_kernel(
+    X_ptr, P_ptr, Out_ptr,
+    B, M, D,
+    stride_xb, stride_xm, stride_xd,
+    stride_pb, stride_pm,
+    BLOCK_D: tl.constexpr,
+):
+    pid_b = tl.program_id(0)
+    pid_d = tl.program_id(1)
+    if M <= 0:
+        return
+
+    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    d_mask = offs_d < D
+    base_b = pid_b * stride_xb
+    base_pb = pid_b * stride_pb
+
+    state = tl.load(X_ptr + base_b + offs_d * stride_xd, mask=d_mask, other=0.0).to(tl.float32)
+    tl.store(Out_ptr + base_b + offs_d * stride_xd, state.to(Out_ptr.dtype.element_ty), mask=d_mask)
+
+    for m in range(1, M):
+        pm = tl.load(P_ptr + base_pb + m * stride_pm).to(tl.float32)
+        xm = tl.load(X_ptr + base_b + m * stride_xm + offs_d * stride_xd, mask=d_mask, other=0.0).to(tl.float32)
+        state = pm * xm + (1.0 - pm) * state
+        tl.store(
+            Out_ptr + base_b + m * stride_xm + offs_d * stride_xd,
+            state.to(Out_ptr.dtype.element_ty),
+            mask=d_mask,
+        )
+
+
+@triton.autotune(
+    configs=[
+        triton.Config({"BLOCK_D": 32}, num_warps=2),
+        triton.Config({"BLOCK_D": 64}, num_warps=4),
+        triton.Config({"BLOCK_D": 128}, num_warps=4),
+        triton.Config({"BLOCK_D": 256}, num_warps=8),
+    ],
+    key=["D"],
+    reset_to_zero=["dP_part_ptr"],
+)
+@triton.jit
+def causal_ema_scan_bwd_kernel(
+    X_ptr, P_ptr, Out_ptr, dOut_ptr, dX_ptr, dP_part_ptr,
+    B, M, D,
+    stride_xb, stride_xm, stride_xd,
+    stride_pb, stride_pm,
+    stride_dpb, stride_dpd, stride_dpm,
+    BLOCK_D: tl.constexpr,
+):
+    pid_b = tl.program_id(0)
+    pid_d = tl.program_id(1)
+    if M <= 0:
+        return
+
+    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    d_mask = offs_d < D
+    base_b = pid_b * stride_xb
+    base_pb = pid_b * stride_pb
+    base_dp = pid_b * stride_dpb + pid_d * stride_dpd
+
+    r = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    for step in range(0, M - 1):
+        m = M - 1 - step
+        dy = tl.load(
+            dOut_ptr + base_b + m * stride_xm + offs_d * stride_xd,
+            mask=d_mask, other=0.0,
+        ).to(tl.float32)
+        r = r + dy
+
+        pm = tl.load(P_ptr + base_pb + m * stride_pm).to(tl.float32)
+        xm = tl.load(
+            X_ptr + base_b + m * stride_xm + offs_d * stride_xd,
+            mask=d_mask, other=0.0,
+        ).to(tl.float32)
+        y_prev = tl.load(
+            Out_ptr + base_b + (m - 1) * stride_xm + offs_d * stride_xd,
+            mask=d_mask, other=0.0,
+        ).to(tl.float32)
+
+        tl.store(
+            dX_ptr + base_b + m * stride_xm + offs_d * stride_xd,
+            (pm * r).to(dX_ptr.dtype.element_ty),
+            mask=d_mask,
+        )
+        dp_val = tl.sum(r * (xm - y_prev), axis=0)
+        tl.store(dP_part_ptr + base_dp + m * stride_dpm, dp_val)
+        r = (1.0 - pm) * r
+
+    dy0 = tl.load(dOut_ptr + base_b + offs_d * stride_xd, mask=d_mask, other=0.0).to(tl.float32)
+    r = r + dy0
+    tl.store(dX_ptr + base_b + offs_d * stride_xd, r.to(dX_ptr.dtype.element_ty), mask=d_mask)
+    tl.store(dP_part_ptr + base_dp, tl.zeros((), dtype=tl.float32))
+
+
+class TritonCausalEMAScanFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, p: torch.Tensor):
+        x = x.contiguous()
+        p = p.contiguous()
+        B, M, D = x.shape
+        out = torch.empty_like(x)
+        grid = lambda meta: (B, triton.cdiv(D, meta["BLOCK_D"]))
+        causal_ema_scan_fwd_kernel[grid](
+            x, p, out,
+            B, M, D,
+            x.stride(0), x.stride(1), x.stride(2),
+            p.stride(0), p.stride(1),
+        )
+        ctx.save_for_backward(x, p, out)
+        return out
+
+    @staticmethod
+    def backward(ctx, dout: torch.Tensor):
+        x, p, out = ctx.saved_tensors
+        dout = dout.contiguous()
+        B, M, D = x.shape
+        dx = torch.empty_like(x)
+        max_d_blocks = triton.cdiv(D, 32)
+        dp_part = torch.zeros((B, max_d_blocks, M), device=x.device, dtype=torch.float32)
+        grid = lambda meta: (B, triton.cdiv(D, meta["BLOCK_D"]))
+        causal_ema_scan_bwd_kernel[grid](
+            x, p, out, dout, dx, dp_part,
+            B, M, D,
+            x.stride(0), x.stride(1), x.stride(2),
+            p.stride(0), p.stride(1),
+            dp_part.stride(0), dp_part.stride(1), dp_part.stride(2),
+        )
+        dp = dp_part.sum(dim=1).to(p.dtype)
+        return dx, dp
+
+
+def triton_causal_ema_scan(x: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+    """
+    H-Net Smoothing Module nedensel EMA taraması (FP32 dahili akümülatör):
+      o_bar[0] = x[0], o_bar[m] = p[m] * x[m] + (1 - p[m]) * o_bar[m-1]
+    """
+    assert x.ndim == 3, f"x shape (B, M, D) olmalı, gelen: {x.shape}"
+    if p.ndim == 3 and p.size(-1) == 1:
+        p = p.squeeze(-1)
+    assert p.shape == x.shape[:2], f"p shape {x.shape[:2]} olmalı, gelen: {p.shape}"
+
+    if not x.is_cuda:
+        B, M, D = x.shape
+        if M == 0:
+            return x.clone()
+        xf = x.float()
+        pf = p.float().unsqueeze(-1)
+        outs = [xf[:, 0, :]]
+        cur = xf[:, 0, :]
+        for m in range(1, M):
+            cur = pf[:, m, :] * xf[:, m, :] + (1.0 - pf[:, m, :]) * cur
+            outs.append(cur)
+        return torch.stack(outs, dim=1).to(x.dtype)
+
+    return TritonCausalEMAScanFunction.apply(x, p.float())
 
 
 # =========================================================
@@ -951,10 +1142,10 @@ def zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5) -> torch.Tensor
 def split_muon_adam_params(model: torch.nn.Module):
     """
     Muon + AdamW standart hibrit ayrımı:
-    - Muon: 2D gizli ağırlıklar (emb/lm_head/router/head_gate/patch_pool hariç) + 3D MoE uzmanları (W1, W2).
-    - AdamW: Embeddings, lm_head, router, küçük kapılar, conv_w, RMSNorm ve tüm 1D/skalerler.
+    - Muon: 2D gizli ağırlıklar (emb/lm_head/router/chunk_router/head_gate/patch_pool hariç) + 3D MoE uzmanları (W1, W2).
+    - AdamW: Embeddings, lm_head, router, chunk_router, küçük kapılar, conv_w, RMSNorm ve tüm 1D/skalerler.
     """
-    adam_keywords = ("emb", "lm_head", "router", "head_gate", "patch_pool", "conv_w", "norm")
+    adam_keywords = ("emb", "lm_head", "chunk_mtp_head", "router", "chunk_router", "head_gate", "patch_pool", "conv_w", "norm")
     muon_params, adam_params = [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:

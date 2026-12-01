@@ -11,8 +11,9 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from tai_slm import (
-    TAISLM,
     TAISLMConfig,
+    TAISLMv2Config,
+    build_model,
     BF16SRMuonHybrid,
     split_muon_adam_params,
     load_memmap_bytes,
@@ -45,10 +46,18 @@ def evaluate(model, val_mm, batch_size=24, seq_len=512, eval_iters=20):
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="TAI-SLM v1.1 BF16+SR Muon Hybrid Pretraining with In-Training Folding")
+    p = argparse.ArgumentParser(description="TAI-SLM v1.1 / v2 BF16+SR Muon Hybrid Pretraining with In-Training Folding")
+    p.add_argument("--model", choices=["v1", "v2"], default="v1")
     p.add_argument("--patch-size", type=int, default=16)
+    p.add_argument("--target-ratios", type=str, default="4.0")
+    p.add_argument("--ratio-loss-weight", type=float, default=0.03)
+    p.add_argument("--chunk-mtp-weight", type=float, default=0.20)
+    p.add_argument("--chunk-mtp-horizons", type=int, default=2)
+    p.add_argument("--chunk-mtp-bytes", type=int, default=4)
     p.add_argument("--steps", type=int, default=1500)
     p.add_argument("--batch-size", type=int, default=24)
+    p.add_argument("--seq-len", type=int, default=512)
+    p.add_argument("--gen-bytes", type=int, default=360)
     p.add_argument("--fold-warmup", type=int, default=25)
     p.add_argument("--no-cuda-graph", action="store_true")
     p.add_argument("--data", type=str, default=os.path.join(REPO_ROOT, "data", "tinystories_full_eos.bin"))
@@ -61,7 +70,7 @@ def main():
     data_path = args.data
     train_mm, val_mm = load_memmap_bytes(data_path, val_fraction=0.01)
 
-    seq_len = 512
+    seq_len = args.seq_len
     patch_size = args.patch_size
     batch_size = args.batch_size
     max_steps = args.steps
@@ -69,20 +78,40 @@ def main():
     min_lr = 2e-4
     use_cuda_graph = (not args.no_cuda_graph) and (device.type == "cuda")
 
-    cfg = TAISLMConfig(
-        vocab_size=256,
-        seq_len=seq_len,
-        patch_size=patch_size,
-        d_local=192,
-        d_global=256,
-        n_heads=4,
-        d_expert=512,
-        num_experts=8,
-        top_k=2,
-        num_loops=2,
-        mtp_depth=3,
-    )
-    model = TAISLM(cfg).to(device=device, dtype=torch.bfloat16)
+    is_v2 = args.model == "v2"
+    if is_v2:
+        cfg = TAISLMv2Config(
+            vocab_size=256,
+            seq_len=seq_len,
+            target_ratios=args.target_ratios,
+            ratio_loss_weight=args.ratio_loss_weight,
+            d_local=192,
+            d_global=256,
+            n_heads=4,
+            d_expert=512,
+            num_experts=8,
+            top_k=2,
+            num_loops=2,
+            mtp_depth=3,
+            chunk_mtp_weight=args.chunk_mtp_weight,
+            chunk_mtp_horizons=args.chunk_mtp_horizons,
+            chunk_mtp_bytes=args.chunk_mtp_bytes,
+        )
+    else:
+        cfg = TAISLMConfig(
+            vocab_size=256,
+            seq_len=seq_len,
+            patch_size=patch_size,
+            d_local=192,
+            d_global=256,
+            n_heads=4,
+            d_expert=512,
+            num_experts=8,
+            top_k=2,
+            num_loops=2,
+            mtp_depth=3,
+        )
+    model = build_model(args.model, cfg).to(device=device, dtype=torch.bfloat16)
 
     if use_cuda_graph:
         model.set_dual_stream(False)
@@ -95,7 +124,16 @@ def main():
 
     print(f"GPU          : {torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'}")
     print(f"Veri Seti    : {os.path.basename(data_path)} ({len(train_mm)/1e9:.2f} GB train / {len(val_mm)/1e6:.1f} MB val, memmap)")
-    print(f"Model        : TAI-SLM v1.1 ({patch_size}B BLT, 512B ctx, T=2 Loop, 2xShortConv+SWA, 8E Top-2, Byte-MTP)")
+    if is_v2:
+        caps = [st.m_cap for st in model.stages]
+        cmtp_hdr = (
+            f", ChunkMTP(w={cfg.chunk_mtp_weight:g}, H={cfg.chunk_mtp_horizons}, K={cfg.chunk_mtp_bytes})"
+            if cfg.chunk_mtp_weight > 0.0
+            else ""
+        )
+        print(f"Model        : TAI-SLM v2 (H-Net ratios={cfg.target_ratios}, M_cap={caps}, {seq_len}B ctx, T=2 Loop, 2xShortConv+SWA, 8E Top-2, Byte-MTP{cmtp_hdr})")
+    else:
+        print(f"Model        : TAI-SLM v1.1 ({patch_size}B BLT, {seq_len}B ctx, T=2 Loop, 2xShortConv+SWA, 8E Top-2, Byte-MTP)")
     print(f"Eğitim Param : {params_before / 1e6:.2f}M (Muon: {n_muon/1e6:.2f}M @ 4B/p | AdamW: {n_adam/1e6:.2f}M @ 8B/p) | BF16: {mb_before:.2f} MB")
     cg_str = "ON (2-Faz: [3L] + Katlanmış [F])" if use_cuda_graph else "OFF (Eager)"
     print(f"Optimizer    : BF16SRMuonHybrid (SR=ON) | CUDA Graph: {cg_str} | Steps: {max_steps}")
@@ -144,12 +182,13 @@ def main():
     prefetcher = AsyncMemmapPrefetcher(train_mm, batch_size, seq_len, device)
     try:
         for step in range(1, max_steps + 1):
-            # 1) 3 -> 2 Matris Katlama Çizelgesi (%0-25: 1.0, %25-80: 1.0->0.0, %80-100: 0.0)
-            s1, s2 = int(max_steps * 0.25), int(max_steps * 0.80)
-            if step <= s1:
+            # 1) 3 -> 2 Matris Katlama Çizelgesi (v1: %25-%80, v2: %40-%85 gecikmeli)
+            fold_s1 = int(max_steps * (0.40 if is_v2 else 0.25))
+            fold_s2 = int(max_steps * (0.85 if is_v2 else 0.80))
+            if step <= fold_s1:
                 alpha = 1.0
-            elif step < s2:
-                p = (step - s1) / (s2 - s1)
+            elif step < fold_s2:
+                p = (step - fold_s1) / (fold_s2 - fold_s1)
                 alpha = 0.5 * (1.0 + math.cos(math.pi * p))
             else:
                 alpha = 0.0
@@ -169,7 +208,7 @@ def main():
 
                 model.set_fold_anneal(0.0)
                 model.eval()
-                xb_chk, _ = get_batch(val_mm, 8, seq_len, device=device)
+                xb_chk, _ = get_batch(val_mm, min(8, batch_size), seq_len, device=device)
                 with torch.no_grad():
                     logits_before, _, _, _ = model(xb_chk, targets=None, use_mtp=False)
                 model.fold_all()
@@ -260,9 +299,19 @@ def main():
                 peak_mb = torch.cuda.max_memory_allocated() / (1024 ** 2) if device.type == "cuda" else 0.0
                 fold_tag = "F" if is_folded else "3L"
                 speed_str = f"{bps/1000:5.1f}k B/s" if timed_steps > 0 else " warmup "
+                chunk_log = ""
+                if is_v2:
+                    parts = []
+                    for st_idx, st in enumerate(model.stages):
+                        rate = max(st.last_boundary_rate.item(), 1e-6)
+                        ovf = st.last_overflow_rate.item() * 100.0
+                        prefix = f"S{st_idx + 1}:" if len(model.stages) > 1 else ""
+                        parts.append(f"{prefix}{1.0 / rate:.2f}B(Ovf {ovf:.1f}%)")
+                    cmtp_log = f" | CMTP: {model.last_chunk_mtp_loss.item():.3f}" if cfg.chunk_mtp_weight > 0.0 else ""
+                    chunk_log = f" | Chunk: {'/'.join(parts)}{cmtp_log}"
                 print(
                     f"Step {step:4d}/{max_steps} [{fold_tag}] | a={alpha:.2f} | TrLoss: {static_main_loss.item():.4f} | "
-                    f"ValLoss: {val_loss:.4f} (BPB {val_bpb:.2f}, PPL {val_ppl:5.2f}) | "
+                    f"ValLoss: {val_loss:.4f} (BPB {val_bpb:.2f}, PPL {val_ppl:5.2f}){chunk_log} | "
                     f"LoopDiff: {ldiff:.3f} | {speed_str} | VRAM: {peak_mb:4.0f}MB",
                     flush=True,
                 )
@@ -272,7 +321,7 @@ def main():
     # Güvenlik yedeği (schedule alpha=0.0'a hiç ulaşmadıysa)
     if not is_folded:
         model.eval()
-        xb_chk, _ = get_batch(val_mm, 8, seq_len, device=device)
+        xb_chk, _ = get_batch(val_mm, min(8, batch_size), seq_len, device=device)
         with torch.no_grad():
             logits_before, _, _, _ = model(xb_chk, targets=None, use_mtp=False)
         model.fold_all()
@@ -297,6 +346,10 @@ def main():
 
     if args.ckpt is not None:
         ckpt_path = args.ckpt
+    elif is_v2:
+        cmtp_suf = "" if cfg.chunk_mtp_weight > 0.0 else "_nocmtp"
+        ckpt_name = f"tai_slm_v2_bf16_folded{cmtp_suf}.pt" if seq_len == 512 else f"tai_slm_v2_bf16_folded_{seq_len}b{cmtp_suf}.pt"
+        ckpt_path = os.path.join(REPO_ROOT, ckpt_name)
     else:
         ckpt_name = "tai_slm_bf16_folded.pt" if patch_size == 16 else f"tai_slm_bf16_folded_p{patch_size}.pt"
         ckpt_path = os.path.join(REPO_ROOT, ckpt_name)
@@ -304,6 +357,7 @@ def main():
     if ckpt_dir:
         os.makedirs(ckpt_dir, exist_ok=True)
     torch.save({
+        "arch": args.model,
         "model": model.state_dict(),
         "folded": True,
         "dataset": data_path,
@@ -312,8 +366,9 @@ def main():
 
     # Canlı metin üretimi
     idx = torch.tensor([list(b"Once upon a time, there was a little ")], dtype=torch.long, device=device)
-    out_idx = model.generate(idx, max_new_bytes=360, temperature=0.8, top_k=25)
-    print(f"\n=== ÜRETİLEN HİKÂYE (TAI-SLM v1.1 — {params_after/1e6:.2f}M BF16 Katlanmış) ===")
+    out_idx = model.generate(idx, max_new_bytes=args.gen_bytes, temperature=0.8, top_k=25)
+    ver_label = "TAI-SLM v2" if is_v2 else "TAI-SLM v1.1"
+    print(f"\n=== ÜRETİLEN HİKÂYE ({ver_label} — {params_after/1e6:.2f}M BF16 Katlanmış) ===")
     print(bytes(out_idx[0].tolist()).decode("utf-8", errors="replace"))
 
 

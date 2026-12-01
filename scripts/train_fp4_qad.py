@@ -12,7 +12,7 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from tai_slm import (
-    TAISLM,
+    build_model,
     BF16SRAdamW,
     load_memmap_bytes,
     get_batch,
@@ -36,8 +36,8 @@ def evaluate(model, val_data, batch_size=24, seq_len=512, eval_iters=25):
     return mean_loss, mean_loss / math.log(2.0), math.exp(min(mean_loss, 20.0))
 
 
-def build_folded_model(cfg):
-    m = TAISLM(cfg).to(device=device, dtype=torch.bfloat16)
+def build_folded_model(cfg, arch: str = "v1"):
+    m = build_model(arch, cfg).to(device=device, dtype=torch.bfloat16)
     m.set_fold_anneal(0.0)
     m.fold_all()
     return m
@@ -56,7 +56,10 @@ def main():
     args = parse_args()
     ckpt_path = args.ckpt
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
-    cfg = ckpt["config"]
+    cfg = dict(ckpt["config"])
+    arch = ckpt.get("arch", "v1")
+    if arch == "v2" and "chunk_mtp_weight" not in cfg and not any(k.startswith("chunk_mtp_") for k in ckpt["model"]):
+        cfg["chunk_mtp_weight"] = 0.0
     seq_len = cfg["seq_len"]
     data_path = ckpt.get("dataset", os.path.join(REPO_ROOT, "data", "tinystories_full_eos.bin"))
     if not os.path.isabs(data_path):
@@ -64,26 +67,28 @@ def main():
     train_data, val_data = load_memmap_bytes(data_path, val_fraction=0.01)
 
     # 1) Dondurulmuş BF16 Öğretmen (Teacher)
-    teacher = build_folded_model(cfg)
+    teacher = build_folded_model(cfg, arch=arch)
     teacher.load_state_dict(ckpt["model"])
     teacher.eval()
     for p in teacher.parameters():
         p.requires_grad_(False)
 
     # 2) FP4 Öğrenci (Student — Triton E2M1 Block-16 + STE)
-    student = build_folded_model(cfg)
+    student = build_folded_model(cfg, arch=arch)
     student.load_state_dict(ckpt["model"])
     student.enable_fp4_qad(True)
 
     n_params = sum(p.numel() for p in student.parameters())
-    fp4_mb = n_params * 0.5 / (1024 ** 2)
+    infer_params = sum(p.numel() for n, p in student.named_parameters() if not n.startswith(("mtp_projs", "chunk_mtp_")))
+    fp4_mb = infer_params * 0.5 / (1024 ** 2)
 
-    loss_bf16, bpb_bf16, ppl_bf16 = evaluate(teacher, val_data, seq_len=seq_len)
-    loss_ptq, bpb_ptq, ppl_ptq = evaluate(student, val_data, seq_len=seq_len)
+    loss_bf16, bpb_bf16, ppl_bf16 = evaluate(teacher, val_data, batch_size=args.batch_size, seq_len=seq_len)
+    loss_ptq, bpb_ptq, ppl_ptq = evaluate(student, val_data, batch_size=args.batch_size, seq_len=seq_len)
 
     print(f"GPU        : {torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'}")
+    print(f"Mimari     : TAI-SLM {arch}")
     print(f"FP4 QAD    : Triton NVFP4 E2M1 (Block=16) + KL Distillation (Teacher=BF16 -> Student=FP4)")
-    print(f"Boyut      : {n_params/1e6:.2f}M param -> FP4 dağıtım ağırlık boyutu ≈ {fp4_mb:.2f} MB!")
+    print(f"Boyut      : {n_params/1e6:.2f}M param (Infer: {infer_params/1e6:.2f}M) -> FP4 dağıtım ağırlık boyutu ≈ {fp4_mb:.2f} MB!")
     print("-" * 88)
     print(f"1) BF16 Öğretmen (Referans)     : ValLoss={loss_bf16:.4f} | BPB={bpb_bf16:.2f} | PPL={ppl_bf16:.2f}")
     print(f"2) Düz FP4 PTQ (Eğitimsiz)      : ValLoss={loss_ptq:.4f} | BPB={bpb_ptq:.2f} | PPL={ppl_ptq:.2f}  (+{loss_ptq - loss_bf16:.4f} kayıp)")
@@ -125,7 +130,7 @@ def main():
             print(f"QAD Step {step:3d}/{qad_steps} | KL: {kl_loss.item():.4f} | FP4 ValLoss: {vl:.4f} (BPB {vb:.2f}, PPL {vp:.2f})", flush=True)
 
     dt = time.perf_counter() - t0
-    loss_qad, bpb_qad, ppl_qad = evaluate(student, val_data, seq_len=seq_len, eval_iters=30)
+    loss_qad, bpb_qad, ppl_qad = evaluate(student, val_data, batch_size=args.batch_size, seq_len=seq_len, eval_iters=30)
 
     print("-" * 88)
     print(f"3) FP4 QAD Sonrası ({dt:.1f}s)       : ValLoss={loss_qad:.4f} | BPB={bpb_qad:.2f} | PPL={ppl_qad:.2f}  (BF16 farkı: {loss_qad - loss_bf16:+.4f})")
@@ -135,11 +140,11 @@ def main():
     out_dir = os.path.dirname(os.path.abspath(args.out))
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
-    torch.save({"model": student.state_dict(), "config": cfg, "fp4_qad": True}, args.out)
+    torch.save({"arch": arch, "model": student.state_dict(), "config": cfg, "fp4_qad": True}, args.out)
 
     idx = torch.tensor([list(b"Once upon a time, there was a little ")], dtype=torch.long, device=device)
     out_idx = student.generate(idx, max_new_bytes=360, temperature=0.8, top_k=25)
-    print("\n=== ÜRETİLEN HİKÂYE (TAI-SLM v1.1 — 4-Bit FP4 QAD!) ===")
+    print(f"\n=== ÜRETİLEN HİKÂYE (TAI-SLM {arch} — 4-Bit FP4 QAD!) ===")
     print(bytes(out_idx[0].tolist()).decode("utf-8", errors="replace"))
 
 

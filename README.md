@@ -18,10 +18,10 @@ TAI/
 │   ├── model_v2.py          # v2 (TAISLMv2: Plain 2L-FFN + Pre-Norm varsayılan, HNetStage, ChunkRouter, CMTP, Streaming)
 │   ├── jax_slm.py           # Sıfır Flax/Optax/Torch bağımlılıklı saf JAX/XLA v1.1 & v2 + Streaming Cache (jax.lax.cond)
 │   ├── ckpt_convert.py      # Kayıpsız çift yönlü JAX (.npz uint16-BF16) <-> PyTorch (.pt strict=True) çevirici
+│   ├── trainer.py           # Birleşik PyTorch/Triton & Saf JAX/XLA eğitim motoru (TrainConfig + train(), --grad-accum)
 │   └── data.py              # Sıfır-RAM np.memmap yükleyici & pinned AsyncMemmapPrefetcher
 ├── scripts/
-│   ├── train_pretrain.py    # PyTorch/Triton Tek-Fazlı v2 / 2-Fazlı v1.1 CUDA Graph pretraining (--model v1|v2)
-│   ├── train_pretrain_jax.py# JAX/XLA (TPU v6e / GPU / CPU) Tek-Fazlı v2 / 2-Fazlı v1.1 @jax.jit pretraining
+│   ├── train_pretrain.py    # Tek birleşik pretraining CLI (--backend auto|torch|jax --model v1|v2 --grad-accum)
 │   └── train_fp4_qad.py     # BF16 Öğretmen -> NVFP4 E2M1 (Block=16) Öğrenci KL QAD damıtma
 ├── tests/
 │   ├── test_kernels.py      # Triton kernel doğruluk, gradyan, BF16-SR ve hız testleri
@@ -82,11 +82,11 @@ python3 tests/test_kernels.py
 python3 tests/test_streaming_v2.py
 python3 tests/test_jax_parity.py
 
-# Pretraining (PyTorch + Tek-Fazlı CUDA Graph; klasik 3->2 + SandwichNorm için: --fold --post-norm)
-python3 scripts/train_pretrain.py --model v2 --seq-len 4096 --batch-size 4 --steps 1200
+# Pretraining (PyTorch/Triton CUDA Graph — varsayılan veya --backend torch; klasik 3->2 + SandwichNorm için: --fold --post-norm)
+python3 scripts/train_pretrain.py --backend torch --model v2 --seq-len 4096 --batch-size 4 --steps 1200
 
-# Pretraining (Saf JAX / TPU v6e / CPU)
-python3 scripts/train_pretrain_jax.py --model v2 --seq-len 4096 --batch-size 16 --steps 1500
+# Pretraining (Saf JAX/XLA — TPU v6e / GPU / CPU)
+python3 scripts/train_pretrain.py --backend jax --model v2 --seq-len 4096 --batch-size 16 --steps 1500
 
 # NVFP4 QAD Damıtma (4-Bit)
 python3 scripts/train_fp4_qad.py --ckpt tai_slm_v2_bf16_folded_4096b.pt --out tai_slm_v2_fp4_qad_4096b.pt --steps 250 --batch-size 4

@@ -1,5 +1,7 @@
 __version__ = "0.2.0"
 
+from .trainer import TrainConfig, train, resolve_backend
+
 try:
     from .model import (
         TAISLM,
@@ -49,6 +51,9 @@ try:
 
     __all__ = [
         "__version__",
+        "TrainConfig",
+        "train",
+        "resolve_backend",
         "build_model",
         "TAISLM",
         "TAISLMConfig",
@@ -80,5 +85,5 @@ try:
         "AsyncMemmapPrefetcher",
     ]
 except ImportError:
-    # Saf JAX/TPU ortamlarında (torch/triton kurulu değilken) tai_slm.jax_slm doğrudan içe aktarılabilir.
-    __all__ = ["__version__"]
+    # Saf JAX/TPU ortamlarında (torch/triton kurulu değilken) tai_slm.jax_slm ve tai_slm.trainer doğrudan içe aktarılabilir.
+    __all__ = ["__version__", "TrainConfig", "train", "resolve_backend"]

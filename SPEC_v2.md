@@ -176,7 +176,7 @@ Autoregressive byte üretiminde her yeni gelen byte için:
 * `tai_slm/model_v2.py` *(`TAISLMv2Config`, `TAISLMv2`, rekürsif `HNetStage`, `ChunkRouter`, `LocalConvBlock` — varsayılan `Plain 2L-FFN + Saf Pre-Norm`)*
 * `tai_slm/jax_slm.py` *(saf JAX/XLA v1.1 & v2 portu — `use_post_norm` ve `use_foldable_ffn` eşleniği ile)*
 * `tai_slm/__init__.py` *(ekleme: `TAISLMv2`, `TAISLMv2Config`, `build_model("v1" | "v2", ...)`, `triton_causal_ema_scan`)*
-* `scripts/train_pretrain.py` & `scripts/train_pretrain_jax.py` *(`--model v1|v2`; v2'de tek-fazlı `Plain 2L + Pre-Norm` varsayılanı, opsiyonel `--fold` ve `--post-norm`)*
+* `tai_slm/trainer.py` & `scripts/train_pretrain.py` *(`--backend auto|torch|jax --model v1|v2`; v2'de tek-fazlı `Plain 2L + Pre-Norm` varsayılanı, `--grad-accum`, opsiyonel `--fold` ve `--post-norm`)*
 * `scripts/train_fp4_qad.py` *(eski/yeni tüm v2 checkpoint'ler için geriye dönük otomatik mimari tespiti)*
 
 ### İki Aşamalı Geliştirme Planı

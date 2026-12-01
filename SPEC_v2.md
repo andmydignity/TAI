@@ -15,7 +15,7 @@
                             ▼
 ┌─────────────────────────────────────────────────────────────┐
 │ 1. LOCAL BYTE ENCODER (Causal, d_local, O(1) Lokal State)   │
-│    - 2 × [GatedShortConv (k=7) + FoldableFFN (3→2)]         │
+│    - 2 × [GatedShortConv (k=7) + Plain 2L-FFN]              │
 │    - Sıfır yerel KV-Cache; keskin morfolojik sınır temsili  │
 └─────────────────────────────────────────────────────────────┘
                             │ h_enc: (B, S, d_local)
@@ -30,14 +30,14 @@
                             │ z_in: (B, M_cap, d_global)
                             ▼
 ┌─────────────────────────────────────────────────────────────┐
-│ 3. GLOBAL BACKBONE (v1.1 DNA'sı — Sadece 2 Global KV-Cache) │
-│    - Prelude  : Head-Wise Gated Global Attn + Partial RoPE  │
-│                 + FoldableFFN (3→2)                         │
-│    - Core(T=2): 1×ShortConv(k=7) + Dar SWA                    │
+│ 3. GLOBAL BACKBONE (Saf Pre-Norm + Plain 2L-FFN, 2 KV)      │
+│    - Prelude  : Pre-Norm + Head-Wise Gated Global Attn      │
+│                 + Partial RoPE + Plain 2L-FFN               │
+│    - Core(T=2): Pre-Norm + 1×ShortConv(k=7) + Dar SWA       │
 │                 + 8E Top-2 Tam-dX MoE (Aux-Loss-Free Bias   │
 │                 + Cross-Loop Cooldown λ=0.4, pad maskeli)   │
-│    - Postlude : Head-Wise Gated Global Attn + Partial RoPE  │
-│                 + FoldableFFN (3→2)                         │
+│    - Postlude : Pre-Norm + Head-Wise Gated Global Attn      │
+│                 + Partial RoPE + Plain 2L-FFN               │
 └─────────────────────────────────────────────────────────────┘
                             │ o: (B, M_cap, d_global)
                             ├──► [Eğitimlik] Chunk-MTP (CMTP, w=0.20, H=2, K=4)
@@ -53,7 +53,7 @@
                             ▼
 ┌─────────────────────────────────────────────────────────────┐
 │ 5. LOCAL BYTE DECODER + BYTE-MTP                            │
-│    - 2 × [GatedShortConv (k=7) + FoldableFFN (3→2)]         │
+│    - 2 × [GatedShortConv (k=7) + Plain 2L-FFN]              │
 │    - Ana Başlık: byte(t+1) | MTP: byte(t+2), byte(t+3)      │
 └─────────────────────────────────────────────────────────────┘
 ```
@@ -95,7 +95,7 @@ $$M_{\text{cap}} = \operatorname{align}_{64}\!\left(\left\lceil \frac{S}{N^*} \c
      * **Global Attention (Prelude/Postlude) ve Dar SWA:** Özel 4D pad maskesi gerekmez; hızlı `is_causal=True` (FlashAttention) yolu %100 korunur.
      * **`GatedShortConv (k=7)` ve Causal EMA Scan:** Yalnızca geriye ($k \le m$) baktığı için sıfır pad sızıntısı olur.
      * **Sparse MoE:** `_accum_load` sayımı `valid_mask` ile ağırlıklandırılır (pad slotlar router yük istatistiğini kirletmez) ve sağ kuyruktaki pad slotlar upsampler tarafından hiç `gather` edilmediği için **tam sıfır (`0`) gradyan** alır; istenirse `valid_mask == 0` slotlarında `topk_ids = -1` verilerek Triton kernel'ı içinde hesaplama da doğrudan atlanır.
-   * Sonuç: Her adım birebir sabit `(B, M_cap, d_global)` şekilleriyle akarak **2-Fazlı CUDA Graph** ve ilerideki **JAX `@jax.jit`** için sıfır şekil değişikliği garantiler.
+   * Sonuç: Her adım birebir sabit `(B, M_cap, d_global)` şekilleriyle akarak **Tek-Fazlı CUDA Graph** (`Baştan 2L`) ve **JAX `@jax.jit`** için sıfır şekil değişikliği garantiler (`--fold` seçilirse klasik 2-fazlı akış da korunur).
 
 ### 2.3. Causal EMA Smoothing Module (`triton_causal_ema_scan`) ve STE Upsampler
 Ayrık sınır seçimi ($b_t \in \{0, 1\}$) üzerinden gradyan akıtabilmek için H-Net Smoothing Module nedensel bir EMA taraması uygular:
@@ -117,18 +117,17 @@ Burada $F = \frac{1}{B S}\sum_{b,t} b^{\text{val}}_{b,t}$ gerçek kesme oranı, 
 $$\frac{\partial \mathcal{L}_{\text{ratio}}}{\partial G} = \frac{N^*}{N^* - 1}\big(N^* F - 1\big)$$
 * **MoE `expert_bias` ile Temel Fark:** MoE'de her token mutlaka sabit Top-2 uzman seçer (`softmax` kaydırmaya duyarsızdır); bu yüzden DeepSeek-tarzı gradyansız `expert_bias` yeterlidir. H-Net'te ise ana CE kaybı Global Backbone'u daha sık çalıştırmak ($p_t \to 1.0$) ister; gradyansız bias kullanmak $p_t \to 1.0$'a yığılmaya yol açıp $(1 - P_m) \to 0$ nedeniyle Smoothing EMA'yı kapatır. H-Net `ratio_loss` ise $F = 1/N^*$ hedefine oturulduğu anda türevi kendiliğinden `0` olarak ana görevle çekişmeyi keser ve aynı anda $M_{\text{cap}}$ taşmasını da önler.
 
-### 2.5. Local Byte Encoder & Decoder (`2× GatedShortConv (k=7)` + `FoldableFFN`)
-* Mevcut autotuned `triton_gated_shortconv` kernel'ını doğrudan yeniden kullanır.
+### 2.5. Local Byte Encoder & Decoder (`2× GatedShortConv (k=7)` + `Plain 2L-FFN`)
+* Mevcut autotuned `triton_gated_shortconv` kernel'ını doğrudan yeniden kullanır; FFN blokları baştan 2-katmanlıdır (`W1 -> SiLU -> W_down`; `--fold` ile opsiyonel `3 → 2` desteklenir).
 * Yerel dikkat penceresi (`Local SWA`) ve yerel KV-cache bulundurmaz; inference bellek maliyeti $O(1)$ sabit konvolüsyon geçmişidir (`6` byte halka tamponu) ve yerel n-gram geçişleri H-Net kosinüs router'ına daha keskin morfolojik/kod sınırları üretir.
 
-### 2.6. Korunan v1.1 Çekirdeği, Gecikmeli `3 → 2` Katlama ve Byte-MTP
-* **Global Backbone:** v1.1 tabanlı sadeleştirilmiş omurga — `Prelude` (`1. Global KV`) → `2-Tur Looped Core` (`1× ShortConv (k=7) + Dar SWA (pencere=32, 0 Global KV) + 8E Top-2 Tam-dX MoE [Aux-Loss-Free Bias + Cooldown λ=0.4]`; `conv2`, `cross_pass_gate` ve `detach_input=True` v2'de kaldırılmıştır) → `Postlude` (`2. Global KV`).
-* **Gecikmeli `3 → 2` Fiziksel Katlama Çizelgesi:** H-Net router'ı ilk adımdan itibaren sınırları oturturken FFN katlaması hareketli hedefe dönüşmesin diye anneal çizelgesi geciktirilir:
-  * `%0 – %40` adım: $\alpha = 1.0$ (sınır keşif dönemi)
-  * `%40 – %85` adım: kosinüs iniş ($\alpha: 1.0 \to 0.0$)
-  * `%85` ($\alpha = 0.0$ anı): fiziksel `fold_all()` + `rebuild_params` + 25 adımlık LR mini-warmup + 2. Faz CUDA Graph yakalaması
-  * `%85 – %100` adım: tamamen katlanmış 2-katmanlı model üzerinde ince ayar
-* **Byte-MTP:** Local Decoder çıkışında `byte(t+1)` ana kaybına ek olarak `byte(t+2)` ve `byte(t+3)` yardımcı başlıkları korunur ($\lambda_{\text{mtp}} = 0.25$, inference'ta sıfır maliyetle atılır).
+### 2.6. Sadeleştirilmiş v1.1 Çekirdeği, `Plain 2L-FFN + Saf Pre-Norm` ve Byte/Chunk-MTP
+* **Global Backbone:** `Prelude` (`1. Global KV`) → `2-Tur Looped Core` (`1× ShortConv (k=7) + Dar SWA (pencere=32, 0 Global KV) + 8E Top-2 Tam-dX MoE [Aux-Loss-Free Bias + Cooldown λ=0.4]`) → `Postlude` (`2. Global KV`). v1.1'den gelen `conv2`, `cross_pass_gate` ve `detach_input=True` v2'de kapalıdır (`Pre-Norm` ve `Plain 2L-FFN` varsayılanıdır).
+* **Neden Varsayılan `Plain 2L-FFN + Saf Pre-Norm`? (`--fold` / `--post-norm` Opsiyonel):**
+  * 40 sabit doğrulama batch'i (`655,360` byte, `4096B` bağlam, `1200` adım) üzerinde yapılan kontrollü A/B deneyleri, aynı `5.23M` çıkarım parametresi bütçesinde `3 → 2` katlamayı kaldırıp baştan **Plain 2L-FFN** kullanmanın BF16 `ValLoss`'u `0.6629 → 0.6437` (**`-0.0192`**, `t=-29.67`, **`40/40`** batch) düşürdüğünü ve `FoldErr` ile katlama anı Muon momentum sıfırlamasını tamamen yok ettiğini göstermiştir.
+  * `Post-Norm`'un kaldırıldığı **`Plain 2L-FFN + Saf Pre-Norm`** (`use_foldable_ffn=False, use_post_norm=False`, `5.22M` infer) bileşimi ise `ValLoss = 0.6449` (`-0.0179`, `t=-30.83`, `40/40` vs `3→2` Slim baz) verirken eğitimi **`104.2k B/s`**'e (**`+%30.4`** hızlanma, `-276 MB` daha az VRAM: `1229 MB`), GPU streaming'i **`227.4 B/s`**'e çıkarmış; eğitimsiz NVFP4 PTQ'da Post-Norm'lu eşleniğinden **`-0.0047` (`36/40`) daha dayanıklı** (`0.6612` vs `0.6659`) ve `250` adım FP4 QAD sonrasında `ValLoss = 0.6434` (`BPB = 0.9282`, `PPL = 1.9029`, **`%109.5`** PTQ geri kazanımı, `~2.49 MB`) elde etmiştir.
+  * Klasik `v1.1` davranışı (`3 → 2` `%40–85` katlama ve Sandwich `Post-Norm`) hem PyTorch hem JAX tarafında `--fold` ve `--post-norm` bayraklarıyla tamamen korunur.
+* **Byte-MTP:** Local Decoder çıkışında `byte(t+1)` ana kaybına ek olarak `byte(t+2)` ve `byte(t+3)` yardımcı başlıkları korunur ($\lambda_{\text{mtp}} = 0.25$, inference'ta sıfır maliyetle atılır; `--mtp-depth 1` ile kapatıldığında `ValLoss` `+0.0098` kötüleştiği gözlenmiştir).
 * **Byte-Grounded Chunk-Level MTP (CMTP — Varsayılan `w=0.20, H=2, K=4`):** `GlobalBackbone` çıkışındaki ($o_{\text{inner}}[:, m]$) her chunk temsilinden, aynı zero-sync `dst` scatter indeksiyle paketlenen **sonraki `H=2` chunk'ın (`m+1`, `m+2`) ilk `K=4` gerçek byte'ı** Cross-Entropy ile tahmin edilir (pad slotları maskelenir). Yerel `enc_res(h)` artık kısayolunun arkasına saklanmayı önleyen doğrudan *deep supervision* sağlar ve 2-turlu MoE çekirdeğinin (`Core(T=2)`) erken/uzun menzilli uzmanlaşmasını artırır; **inference'ta tamamen atıldığı için ek parametre veya FLOP maliyeti `0`'dır.**
 
 ---
@@ -155,16 +154,16 @@ Autoregressive byte üretiminde her yeni gelen byte için:
 
 ## 4. Ölçek Tablosu
 
-| Parametre | RTX 3050 Prototip (1-Stage, ~7M) | Hedef SLM 1-Stage (~150M–300M) | Büyük 2-Stage / TPU v6e Hazır (~500M–1.4B) |
+| Parametre | RTX 3050 Prototip (1-Stage, ~5.69M / 5.22M Infer) | Hedef SLM 1-Stage (~150M–300M) | Büyük 2-Stage / TPU v6e Hazır (~500M–1.4B) |
 | :--- | :---: | :---: | :---: |
 | `num_stages` / `target_ratios` | `1` / `(4.0,)` | `1` / `(4.5,)` | **`2` / `(3.0, 4.0)`** (~12×) |
 | `seq_len` (byte) | 512 | 4096 – 8192 | 8192 – 16384 |
 | `M_cap` (`align_64` / `align_128`) | `192` | `1408` – `2752` | Stage1: ~`4096` / Stage2: ~`1024` |
 | `d_local` / `d_global` | `192` / `256` *(veya TPU için 256/512)* | `512` / `768` | **`512` / `1024`–`1536`** *(128/256 MXU katı)* |
 | `d_expert` / `MoE` | `512` / `8E Top-2 + 1 Shared` | `1536` / `8–16E Top-2 + 1 Shared` | `2048–3072` / `8–16E Top-2 + 1 Shared` |
-| Local Encoder / Decoder | `2× GatedShortConv (k=7) + FoldableFFN` | `2× GatedShortConv (k=7) + FoldableFFN` | Stage başına `2× GatedShortConv (k=7)` |
-| Global Backbone (`T=2`) | `Prelude + 2×Core + Postlude` (2 KV) | `Prelude + 2×Core + Postlude` (2 KV) | `Prelude + 2×Core + Postlude` (2 KV) |
-| `3 → 2` Fold Çizelgesi | `%40–85` anneal → `%85` fold | `%40–85` anneal → `%85` fold | `%40–85` anneal → `%85` fold |
+| Local Encoder / Decoder | `2× GatedShortConv (k=7) + Plain 2L-FFN` | `2× GatedShortConv (k=7) + Plain 2L-FFN` | Stage başına `2× GatedShortConv (k=7)` |
+| Global Backbone (`T=2`) | `Prelude + 2×Core + Postlude` (Pre-Norm, 2 KV) | `Prelude + 2×Core + Postlude` (Pre-Norm, 2 KV) | `Prelude + 2×Core + Postlude` (Pre-Norm, 2 KV) |
+| FFN / Katlama Modu | **Tek-Fazlı `Plain 2L-FFN`** *(opsiyonel `--fold`)* | **Tek-Fazlı `Plain 2L-FFN`** *(opsiyonel `--fold`)* | **Tek-Fazlı `Plain 2L-FFN`** *(opsiyonel `--fold`)* |
 | Sıkıştırma & Dengeleme | H-Net `ratio_loss (0.03)` + Aux-Loss-Free MoE | H-Net `ratio_loss (0.03)` + Aux-Loss-Free MoE | Kademe başına `ratio_loss` + Aux-Loss-Free MoE |
 | Pretrain / Deploy | `BF16+SR MuonHybrid` / `FP4 QAD` | `BF16+SR MuonHybrid` / `FP4 QAD` | `BF16+SR (TPU XLA)` / `FP4 QAD` |
 
@@ -173,11 +172,12 @@ Autoregressive byte üretiminde her yeni gelen byte için:
 ## 5. Birleşik Paket Yapısı ve Uygulama Yol Haritası
 
 ### Paket Düzeni (Mevcut `tai_slm/` İçinde)
-* `tai_slm/model.py` *(dokunulmaz — v1.1 16-Byte BLT referansı)*
-* `tai_slm/kernels.py` *(ekleme: `triton_causal_ema_scan` Fwd+Bwd + `split_muon_adam_params` içine `chunk_router` kuralı)*
-* `tai_slm/model_v2.py` *(yeni — `TAISLMv2Config`, `TAISLMv2`, rekürsif `HNetStage`, `ChunkRouter`, `LocalConvBlock`)*
+* `tai_slm/model.py` *(v1.1 16-Byte BLT varsayılanı dokunulmaz — `7.10M`; v2 için opsiyonel `foldable` / `use_post_norm` bayraklarını destekler)*
+* `tai_slm/model_v2.py` *(`TAISLMv2Config`, `TAISLMv2`, rekürsif `HNetStage`, `ChunkRouter`, `LocalConvBlock` — varsayılan `Plain 2L-FFN + Saf Pre-Norm`)*
+* `tai_slm/jax_slm.py` *(saf JAX/XLA v1.1 & v2 portu — `use_post_norm` ve `use_foldable_ffn` eşleniği ile)*
 * `tai_slm/__init__.py` *(ekleme: `TAISLMv2`, `TAISLMv2Config`, `build_model("v1" | "v2", ...)`, `triton_causal_ema_scan`)*
-* `scripts/train_pretrain.py` & `scripts/train_fp4_qad.py` *(`--model v1|v2` ve v2 için gecikmeli `%40–85` fold desteği)*
+* `scripts/train_pretrain.py` & `scripts/train_pretrain_jax.py` *(`--model v1|v2`; v2'de tek-fazlı `Plain 2L + Pre-Norm` varsayılanı, opsiyonel `--fold` ve `--post-norm`)*
+* `scripts/train_fp4_qad.py` *(eski/yeni tüm v2 checkpoint'ler için geriye dönük otomatik mimari tespiti)*
 
 ### İki Aşamalı Geliştirme Planı
 1. **Aşama 1 — PyTorch + Triton + RTX 3050 Doğrulaması (Öncelikli):**

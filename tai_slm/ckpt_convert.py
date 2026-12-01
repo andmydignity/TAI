@@ -262,6 +262,10 @@ def main():
                 cfg["use_second_conv"] = True
             if "use_cross_pass_gate" not in cfg and any(".core.cross_pass_gate." in k for k in ckpt["model"]):
                 cfg["use_cross_pass_gate"] = True
+            if "use_post_norm" not in cfg and any(".post_norm1." in k for k in ckpt["model"]):
+                cfg["use_post_norm"] = True
+            if "use_foldable_ffn" not in cfg and any(".ffn.w2." in k for k in ckpt["model"]):
+                cfg["use_foldable_ffn"] = True
         params, state = torch_to_jax_params(arch, ckpt["model"], cfg)
         save_jax_checkpoint(
             args.out, arch=arch, cfg=cfg, params=params, state=state,

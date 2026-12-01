@@ -192,33 +192,34 @@ def test_primitives():
 
 
 def test_full_model_parity():
-    print("=== 2. TEST: Tam Model Sayısal Paritesi (PyTorch vs JAX FP32 < 1e-3) + Nedensellik ===")
+    print("=== 2. TEST: Tam Model Sayısal Paritesi (PyTorch vs JAX: IEEE < 1e-4 & CUDA TF32 < 3e-3) + Nedensellik ===")
     torch.manual_seed(123)
-    pt_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     B, S = 2, 128
     idx_np = np.random.default_rng(1).integers(0, 256, size=(B, S), dtype=np.int64)
     tgt_np = np.random.default_rng(2).integers(0, 256, size=(B, S), dtype=np.int64)
-    idx_pt, tgt_pt = torch.from_numpy(idx_np).to(pt_dev), torch.from_numpy(tgt_np).to(pt_dev)
+    idx_cpu, tgt_cpu = torch.from_numpy(idx_np), torch.from_numpy(tgt_np)
+    has_cuda = torch.cuda.is_available()
     idx_j, tgt_j = jnp.asarray(idx_np, dtype=jnp.int32), jnp.asarray(tgt_np, dtype=jnp.int32)
 
     cases = [
         ("v1", dict(vocab_size=256, seq_len=S, patch_size=16, d_local=64, d_global=64, n_heads=4, d_expert=128, num_experts=8, top_k=2, num_loops=2, mtp_depth=3)),
         ("v2_1stage", dict(vocab_size=256, seq_len=S, target_ratios=(4.0,), cap_factor=1.5, ratio_loss_weight=0.03, d_local=64, d_global=64, n_heads=4, d_expert=128, num_experts=8, top_k=2, num_loops=2, mtp_depth=3)),
         ("v2_2stage", dict(vocab_size=256, seq_len=S, target_ratios=(3.0, 4.0), cap_factor=1.5, ratio_loss_weight=0.03, d_local=64, d_global=64, n_heads=4, d_expert=128, num_experts=8, top_k=2, num_loops=2, mtp_depth=3)),
+        ("v2_fold_pn", dict(vocab_size=256, seq_len=S, target_ratios=(4.0,), cap_factor=1.5, ratio_loss_weight=0.03, d_local=64, d_global=64, n_heads=4, d_expert=128, num_experts=8, top_k=2, num_loops=2, mtp_depth=3, use_post_norm=True, use_foldable_ffn=True)),
     ]
 
     for label, kw in cases:
         arch = "v1" if label == "v1" else "v2"
-        pt_m = build_model(arch, **kw).to(pt_dev).eval()
+        pt_m = build_model(arch, **kw).to("cpu").eval()
         pt_m.set_fold_anneal(0.7)
         with torch.no_grad():
-            pt_log, pt_tot, pt_main, _ = pt_m(idx_pt, tgt_pt, use_mtp=True)
+            pt_log, pt_tot, pt_main, _ = pt_m(idx_cpu, tgt_cpu, use_mtp=True)
 
         j_cfg = JaxV1Config(**kw) if arch == "v1" else JaxV2Config(**kw)
         j_params, j_state = torch_to_jax_params(arch, pt_m.state_dict(), j_cfg)
         j_log, j_tot, j_main, _ = apply_jax_model(arch, j_params, j_state, j_cfg, idx_j, tgt_j, alpha=0.7, use_mtp=True)
 
-        err_log = (pt_log.cpu() - _to_torch(j_log)).abs().max().item()
+        err_log = (pt_log - _to_torch(j_log)).abs().max().item()
         err_main = abs(pt_main.item() - float(j_main))
         err_tot = abs(pt_tot.item() - float(j_tot))
 
@@ -228,9 +229,19 @@ def test_full_model_parity():
         j_log2, _, _, _ = apply_jax_model(arch, j_params, j_state, j_cfg, idx2, targets=None, alpha=0.7, use_mtp=False)
         caus_diff = float(jnp.max(jnp.abs(j_log[:, :pos, :] - j_log2[:, :pos, :])))
 
-        print(f"  {label:10s} | logits_err={err_log:.2e} | main_err={err_main:.2e} | total_err={err_tot:.2e} | causality={caus_diff:.1e}")
-        # Triton tl.dot(fp32, fp32) varsayılan TF32 (~1e-3) kullandığı için logits eşiği 1e-3, loss < 1e-4
-        assert err_log < 1e-3 and err_main < 1e-4 and err_tot < 1e-4 and caus_diff == 0.0
+        cuda_str = ""
+        assert err_log < 1e-4 and err_main < 1e-5 and err_tot < 1e-5 and caus_diff == 0.0
+        if has_cuda:
+            pt_m_cuda = pt_m.to("cuda")
+            with torch.no_grad():
+                pt_log_c, pt_tot_c, pt_main_c, _ = pt_m_cuda(idx_cpu.to("cuda"), tgt_cpu.to("cuda"), use_mtp=True)
+            err_log_c = (pt_log_c.cpu() - _to_torch(j_log)).abs().max().item()
+            err_main_c = abs(pt_main_c.item() - float(j_main))
+            err_tot_c = abs(pt_tot_c.item() - float(j_tot))
+            cuda_str = f" | cuda_tf32={err_log_c:.2e}"
+            assert err_log_c < 3e-3 and err_main_c < 1e-4 and err_tot_c < 1e-4
+
+        print(f"  {label:10s} | cpu_ieee={err_log:.2e} (main={err_main:.2e}, tot={err_tot:.2e}){cuda_str} | causality={caus_diff:.1e}")
     print()
 
 
@@ -241,14 +252,15 @@ def test_fold_and_checkpoint_roundtrip():
     idx_j = jnp.asarray(idx_np)
     idx_pt = torch.from_numpy(idx_np.astype(np.int64)).to(pt_dev)
 
-    for arch, kw in [
-        ("v1", dict(vocab_size=256, seq_len=128, patch_size=16, d_local=64, d_global=64, n_heads=4, d_expert=128)),
-        ("v2", dict(vocab_size=256, seq_len=128, target_ratios=(3.0, 4.0), d_local=64, d_global=64, n_heads=4, d_expert=128)),
+    for label, arch, kw in [
+        ("v1", "v1", dict(vocab_size=256, seq_len=128, patch_size=16, d_local=64, d_global=64, n_heads=4, d_expert=128)),
+        ("v2_2l_pn", "v2", dict(vocab_size=256, seq_len=128, target_ratios=(3.0, 4.0), d_local=64, d_global=64, n_heads=4, d_expert=128)),
+        ("v2_3l_pn", "v2", dict(vocab_size=256, seq_len=128, target_ratios=(3.0, 4.0), d_local=64, d_global=64, n_heads=4, d_expert=128, use_post_norm=True, use_foldable_ffn=True)),
     ]:
         with tempfile.TemporaryDirectory() as td:
             # FP32 tam kesin katlama kontrolü + BF16 roundtrip kontrolü
             for dt_name, j_dt, pt_dt, fold_tol, rt_tol in [
-                ("FP32", jnp.float32, torch.float32, 1e-4, 1e-3),
+                ("FP32", jnp.float32, torch.float32, 1e-4, 3e-3 if pt_dev.type == "cuda" else 1e-4),
                 ("BF16", jnp.bfloat16, torch.bfloat16, 0.25, 0.25),
             ]:
                 (params, state), cfg = init_jax_model(arch, kw, jax.random.PRNGKey(0), dtype=j_dt)
@@ -259,7 +271,7 @@ def test_fold_and_checkpoint_roundtrip():
                 log_after, _, _, _ = apply_jax_model(arch, folded_p, state, cfg, idx_j, targets=None, alpha=0.0, use_mtp=False)
                 fold_err = float(jnp.max(jnp.abs(log_before.astype(jnp.float32) - log_after.astype(jnp.float32))))
 
-                npz_path = os.path.join(td, f"{arch}_{dt_name}.npz")
+                npz_path = os.path.join(td, f"{label}_{dt_name}.npz")
                 save_jax_checkpoint(npz_path, arch=arch, cfg=cfg, params=folded_p, state=state, folded=True, dataset="tiny")
                 loaded = load_jax_checkpoint(npz_path)
 
@@ -285,7 +297,7 @@ def test_fold_and_checkpoint_roundtrip():
                 with torch.no_grad():
                     pt_out, _, _, _ = pt_m(idx_pt, targets=None, use_mtp=False)
                 roundtrip_err = (pt_out.cpu().float() - _to_torch(log_after.astype(jnp.float32))).abs().max().item()
-                print(f"  {arch} [{dt_name}] | w_diff={w_max_diff:.1e} | JAX FoldErr={fold_err:.2e} | NPZ->PyTorch(strict=True) err={roundtrip_err:.2e}")
+                print(f"  {label:8s} [{dt_name}] | w_diff={w_max_diff:.1e} | JAX FoldErr={fold_err:.2e} | NPZ->PyTorch(strict=True) err={roundtrip_err:.2e}")
                 assert fold_err < fold_tol and roundtrip_err < rt_tol
                 assert folded_opt["step"] == 0
     print()
@@ -303,11 +315,16 @@ def test_v2_jax_streaming_cache():
         ("v2_2stage", dict(vocab_size=256, seq_len=seq_len, target_ratios=(2.0, 2.0), cap_factor=3.5, d_local=64, d_global=64, n_heads=4, d_expert=128, num_experts=8, top_k=2, num_loops=2, chunk_mtp_weight=0.0)),
     ]
 
+    modes = [
+        ("2L-PreNorm", {}, False),
+        ("3L-PN", {"use_post_norm": True, "use_foldable_ffn": True}, False),
+        ("F-PN", {"use_post_norm": True, "use_foldable_ffn": True}, True),
+    ]
     for label, kw in configs:
-        for folded in (False, True):
-            alpha_val = 0.0 if folded else 0.7
-            fold_tag = "F" if folded else "3L"
-            (params, state), cfg = init_jax_model("v2", kw, jax.random.PRNGKey(42), dtype=jnp.float32)
+        for fold_tag, extra_kw, folded in modes:
+            cfg_kw = dict(kw, **extra_kw)
+            (params, state), cfg = init_jax_model("v2", cfg_kw, jax.random.PRNGKey(42), dtype=jnp.float32)
+            alpha_val = 0.0 if (folded or not cfg.use_foldable_ffn) else 0.7
             if folded:
                 params, _ = fold_params_and_opt(params, None)
 

@@ -3,7 +3,7 @@ TAI-SLM v1.1 & v2 Saf JAX / XLA (TPU v6e / GPU / CPU) Motoru.
 - Sıfır Flax / Optax / PyTorch bağımlılığı.
 - Sabit şekilli JIT: jax.nn.dot_product_attention (Global + Dar SWA),
   jax.lax.ragged_dot (Sparse MoE + stop_gradient), jax.lax.associative_scan (H-Net EMA),
-  Bit-Seviyesi Stochastic Rounding Muon Hybrid + Eğitim içi 3->2 Matris Katlama.
+  Bit-Seviyesi Stochastic Rounding Muon Hybrid + v1.1 Katlama / v2 Tek-Fazlı Plain 2L + Pre-Norm.
 """
 
 import math
@@ -63,6 +63,8 @@ class JaxV2Config:
     use_second_conv: bool = False
     use_cross_pass_gate: bool = False
     detach_moe_input: bool = False
+    use_post_norm: bool = False
+    use_foldable_ffn: bool = False
 
     def __post_init__(self):
         if isinstance(self.target_ratios, str):
@@ -113,6 +115,10 @@ def rms_norm(x: jnp.ndarray, weight: jnp.ndarray, eps: float = 1e-6) -> jnp.ndar
     xf = x.astype(jnp.float32)
     norm = xf * jax.lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + eps)
     return (norm * weight.astype(jnp.float32)).astype(orig_dtype)
+
+
+def _opt_norm(x: jnp.ndarray, p: dict, key: str) -> jnp.ndarray:
+    return rms_norm(x, p[key]["weight"]) if key in p else x
 
 
 def build_rope_cache(max_seq: int, head_dim: int, base: float = 10000.0):
@@ -279,9 +285,9 @@ def jax_local_conv_block(x: jnp.ndarray, p: dict, alpha: jax.Array) -> jnp.ndarr
 
 def jax_global_sandwich_block(x: jnp.ndarray, p: dict, n_heads: int, alpha: jax.Array) -> jnp.ndarray:
     h_attn = jax_head_wise_gated_attention(rms_norm(x, p["pre_norm1"]["weight"]), p["attn"], n_heads, window_size=None)
-    x = x + rms_norm(h_attn, p["post_norm1"]["weight"])
+    x = x + _opt_norm(h_attn, p, "post_norm1")
     h_ffn = jax_foldable_ffn(rms_norm(x, p["pre_norm2"]["weight"]), p["ffn"], alpha)
-    x = x + rms_norm(h_ffn, p["post_norm2"]["weight"])
+    x = x + _opt_norm(h_ffn, p, "post_norm2")
     return x
 
 
@@ -363,12 +369,12 @@ def jax_looped_core_block(
         g_msg = jax.nn.sigmoid(_linear(gate_in, p["cross_pass_gate"]["weight"]).astype(jnp.float32)).astype(x.dtype)
         x = x + jnp.asarray(0.25, dtype=x.dtype) * g_msg * prev_state
 
-    x = x + rms_norm(jax_gated_shortconv_layer(rms_norm(x + step_emb, p["n_c1_in"]["weight"]), p["conv1"]), p["n_c1_out"]["weight"])
+    x = x + _opt_norm(jax_gated_shortconv_layer(rms_norm(x + step_emb, p["n_c1_in"]["weight"]), p["conv1"]), p, "n_c1_out")
     if "conv2" in p:
-        x = x + rms_norm(jax_gated_shortconv_layer(rms_norm(x, p["n_c2_in"]["weight"]), p["conv2"]), p["n_c2_out"]["weight"])
-    x = x + rms_norm(
+        x = x + _opt_norm(jax_gated_shortconv_layer(rms_norm(x, p["n_c2_in"]["weight"]), p["conv2"]), p, "n_c2_out")
+    x = x + _opt_norm(
         jax_head_wise_gated_attention(rms_norm(x, p["n_swa_in"]["weight"]), p["swa"], n_heads, window_size=swa_window),
-        p["n_swa_out"]["weight"],
+        p, "n_swa_out",
     )
     moe_out, cur_probs, pass_load = jax_hierarchical_moe(
         rms_norm(x, p["n_moe_in"]["weight"]),
@@ -382,7 +388,7 @@ def jax_looped_core_block(
         valid_mask=valid_mask,
         detach_input=detach_moe_input,
     )
-    x = x + rms_norm(moe_out, p["n_moe_out"]["weight"])
+    x = x + _opt_norm(moe_out, p, "n_moe_out")
     return x, cur_probs, pass_load
 
 
@@ -395,7 +401,13 @@ def _init_linear(key, out_f: int, in_f: int, dtype) -> dict:
     return {"weight": w}
 
 
-def _init_ffn(key, d_model: int, d_hidden: int, dtype) -> dict:
+def _init_ffn(key, d_model: int, d_hidden: int, dtype, foldable: bool = True) -> dict:
+    if not foldable:
+        k1, k2 = jax.random.split(key, 2)
+        return {
+            "w1": _init_linear(k1, d_hidden, d_model, dtype),
+            "w_down_folded": _init_linear(k2, d_model, d_hidden, dtype),
+        }
     k1, k2, k3 = jax.random.split(key, 3)
     return {
         "w1": _init_linear(k1, d_hidden, d_model, dtype),
@@ -433,26 +445,36 @@ def _init_local_byte_block(key, d_local: int, n_heads: int, dtype) -> dict:
     }
 
 
-def _init_local_conv_block(key, d_model: int, kernel_size: int, dtype) -> dict:
+def _init_local_conv_block(key, d_model: int, kernel_size: int, dtype, foldable_ffn: bool = False) -> dict:
     kc, kf = jax.random.split(key)
     return {
         "n1": {"weight": jnp.ones((d_model,), dtype=dtype)},
         "conv": _init_shortconv(kc, d_model, kernel_size, dtype),
         "n2": {"weight": jnp.ones((d_model,), dtype=dtype)},
-        "ffn": _init_ffn(kf, d_model, d_model * 2, dtype),
+        "ffn": _init_ffn(kf, d_model, d_model * 2, dtype, foldable=foldable_ffn),
     }
 
 
-def _init_sandwich(key, d_global: int, n_heads: int, d_ff: int, dtype) -> dict:
+def _init_sandwich(
+    key,
+    d_global: int,
+    n_heads: int,
+    d_ff: int,
+    dtype,
+    use_post_norm: bool = True,
+    foldable_ffn: bool = True,
+) -> dict:
     ka, kf = jax.random.split(key)
-    return {
+    blk = {
         "pre_norm1": {"weight": jnp.ones((d_global,), dtype=dtype)},
         "attn": _init_attn(ka, d_global, n_heads, dtype),
-        "post_norm1": {"weight": jnp.ones((d_global,), dtype=dtype)},
         "pre_norm2": {"weight": jnp.ones((d_global,), dtype=dtype)},
-        "ffn": _init_ffn(kf, d_global, d_ff, dtype),
-        "post_norm2": {"weight": jnp.ones((d_global,), dtype=dtype)},
+        "ffn": _init_ffn(kf, d_global, d_ff, dtype, foldable=foldable_ffn),
     }
+    if use_post_norm:
+        blk["post_norm1"] = {"weight": jnp.ones((d_global,), dtype=dtype)}
+        blk["post_norm2"] = {"weight": jnp.ones((d_global,), dtype=dtype)}
+    return blk
 
 
 def _init_core(
@@ -464,6 +486,8 @@ def _init_core(
     dtype,
     use_second_conv: bool = True,
     use_cross_pass_gate: bool = True,
+    use_post_norm: bool = True,
+    foldable_ffn: bool = True,
 ) -> dict:
     k = jax.random.split(key, 8)
     w1 = (jax.random.normal(k[3], (num_experts, d_global, d_expert), dtype=jnp.float32) / math.sqrt(d_global)).astype(dtype)
@@ -471,25 +495,27 @@ def _init_core(
     core = {
         "n_c1_in": {"weight": jnp.ones((d_global,), dtype=dtype)},
         "conv1": _init_shortconv(k[0], d_global, 7, dtype),
-        "n_c1_out": {"weight": jnp.ones((d_global,), dtype=dtype)},
         "n_swa_in": {"weight": jnp.ones((d_global,), dtype=dtype)},
         "swa": _init_attn(k[2], d_global, n_heads, dtype),
-        "n_swa_out": {"weight": jnp.ones((d_global,), dtype=dtype)},
         "n_moe_in": {"weight": jnp.ones((d_global,), dtype=dtype)},
         "moe": {
             "log_scale": jnp.asarray(math.log(4.0), dtype=dtype),
             "W1": w1,
             "W2": w2,
             "expert_gate": jnp.asarray(0.5, dtype=dtype),
-            "shared_manager": _init_ffn(k[5], d_global, d_expert, dtype),
+            "shared_manager": _init_ffn(k[5], d_global, d_expert, dtype, foldable=foldable_ffn),
             "router": _init_linear(k[6], num_experts, d_global * 2, dtype),
         },
-        "n_moe_out": {"weight": jnp.ones((d_global,), dtype=dtype)},
     }
+    if use_post_norm:
+        core["n_c1_out"] = {"weight": jnp.ones((d_global,), dtype=dtype)}
+        core["n_swa_out"] = {"weight": jnp.ones((d_global,), dtype=dtype)}
+        core["n_moe_out"] = {"weight": jnp.ones((d_global,), dtype=dtype)}
     if use_second_conv:
         core["n_c2_in"] = {"weight": jnp.ones((d_global,), dtype=dtype)}
         core["conv2"] = _init_shortconv(k[1], d_global, 7, dtype)
-        core["n_c2_out"] = {"weight": jnp.ones((d_global,), dtype=dtype)}
+        if use_post_norm:
+            core["n_c2_out"] = {"weight": jnp.ones((d_global,), dtype=dtype)}
     if use_cross_pass_gate:
         core["cross_pass_gate"] = _init_linear(k[7], d_global, d_global * 2, dtype)
     return core
@@ -545,11 +571,11 @@ def init_v2_params(cfg: JaxV2Config, key: jax.Array, dtype=jnp.bfloat16):
         d_in = cfg.d_local if stage_idx == 0 else cfg.d_global
         d_inner = cfg.d_global
         enc_blocks = {
-            str(i): _init_local_conv_block(jax.random.fold_in(sk[0], i), d_in, 7, dtype)
+            str(i): _init_local_conv_block(jax.random.fold_in(sk[0], i), d_in, 7, dtype, foldable_ffn=cfg.use_foldable_ffn)
             for i in range(cfg.local_layers)
         }
         dec_blocks = {
-            str(i): _init_local_conv_block(jax.random.fold_in(sk[1], i), d_in, 7, dtype)
+            str(i): _init_local_conv_block(jax.random.fold_in(sk[1], i), d_in, 7, dtype, foldable_ffn=cfg.use_foldable_ffn)
             for i in range(cfg.local_layers)
         }
         if stage_idx + 1 < num_stages:
@@ -557,13 +583,20 @@ def init_v2_params(cfg: JaxV2Config, key: jax.Array, dtype=jnp.bfloat16):
         else:
             bk = jax.random.split(sk[2], 4)
             inner = {
-                "prelude": _init_sandwich(bk[0], cfg.d_global, cfg.n_heads, cfg.d_expert, dtype),
+                "prelude": _init_sandwich(
+                    bk[0], cfg.d_global, cfg.n_heads, cfg.d_expert, dtype,
+                    use_post_norm=cfg.use_post_norm, foldable_ffn=cfg.use_foldable_ffn,
+                ),
                 "step_emb": {"weight": jax.random.normal(bk[1], (cfg.num_loops, cfg.d_global), dtype=jnp.float32).astype(dtype)},
                 "core": _init_core(
                     bk[2], cfg.d_global, cfg.n_heads, cfg.d_expert, cfg.num_experts, dtype,
                     use_second_conv=cfg.use_second_conv, use_cross_pass_gate=cfg.use_cross_pass_gate,
+                    use_post_norm=cfg.use_post_norm, foldable_ffn=cfg.use_foldable_ffn,
                 ),
-                "postlude": _init_sandwich(bk[3], cfg.d_global, cfg.n_heads, cfg.d_expert, dtype),
+                "postlude": _init_sandwich(
+                    bk[3], cfg.d_global, cfg.n_heads, cfg.d_expert, dtype,
+                    use_post_norm=cfg.use_post_norm, foldable_ffn=cfg.use_foldable_ffn,
+                ),
                 "global_out_norm": {"weight": jnp.ones((cfg.d_global,), dtype=dtype)},
             }
         eye_in = jnp.eye(d_in, dtype=dtype)
@@ -1347,17 +1380,17 @@ def _local_conv_step_jax(x_step: jnp.ndarray, p: dict, hist: jnp.ndarray, alpha:
 
 def _sandwich_prefill_jax(x: jnp.ndarray, p: dict, n_heads: int, alpha: jax.Array, max_cache_len: int = None):
     h_attn, kv = _attn_prefill_jax(rms_norm(x, p["pre_norm1"]["weight"]), p["attn"], n_heads, window_size=None, max_cache_len=max_cache_len)
-    x = x + rms_norm(h_attn, p["post_norm1"]["weight"])
+    x = x + _opt_norm(h_attn, p, "post_norm1")
     h_ffn = jax_foldable_ffn(rms_norm(x, p["pre_norm2"]["weight"]), p["ffn"], alpha)
-    x = x + rms_norm(h_ffn, p["post_norm2"]["weight"])
+    x = x + _opt_norm(h_ffn, p, "post_norm2")
     return x, kv
 
 
 def _sandwich_step_jax(x_step: jnp.ndarray, p: dict, n_heads: int, alpha: jax.Array, kv: dict):
     h_attn, new_kv = _attn_step_jax(rms_norm(x_step, p["pre_norm1"]["weight"]), p["attn"], n_heads, None, kv)
-    x = x_step + rms_norm(h_attn, p["post_norm1"]["weight"])
+    x = x_step + _opt_norm(h_attn, p, "post_norm1")
     h_ffn = jax_foldable_ffn(rms_norm(x, p["pre_norm2"]["weight"]), p["ffn"], alpha)
-    x = x + rms_norm(h_ffn, p["post_norm2"]["weight"])
+    x = x + _opt_norm(h_ffn, p, "post_norm2")
     return x, new_kv
 
 
@@ -1381,21 +1414,21 @@ def _core_prefill_jax(
         x = x + jnp.asarray(0.25, dtype=x.dtype) * g_msg * prev_state
 
     c1, h1 = _shortconv_prefill_jax(rms_norm(x + step_emb, p["n_c1_in"]["weight"]), p["conv1"])
-    x = x + rms_norm(c1, p["n_c1_out"]["weight"])
+    x = x + _opt_norm(c1, p, "n_c1_out")
     loop_cache = {"conv1": h1}
     if "conv2" in p:
         c2, h2 = _shortconv_prefill_jax(rms_norm(x, p["n_c2_in"]["weight"]), p["conv2"])
-        x = x + rms_norm(c2, p["n_c2_out"]["weight"])
+        x = x + _opt_norm(c2, p, "n_c2_out")
         loop_cache["conv2"] = h2
     sa, swa_kv = _attn_prefill_jax(rms_norm(x, p["n_swa_in"]["weight"]), p["swa"], n_heads, window_size=swa_window)
-    x = x + rms_norm(sa, p["n_swa_out"]["weight"])
+    x = x + _opt_norm(sa, p, "n_swa_out")
     loop_cache["swa"] = swa_kv
     moe_out, cur_probs, _ = jax_hierarchical_moe(
         rms_norm(x, p["n_moe_in"]["weight"]), step_emb, p["moe"], s,
         alpha=alpha, num_experts=num_experts, top_k=top_k, prev_probs=prev_probs, valid_mask=None,
         detach_input=detach_moe_input,
     )
-    x = x + rms_norm(moe_out, p["n_moe_out"]["weight"])
+    x = x + _opt_norm(moe_out, p, "n_moe_out")
     return x, cur_probs, loop_cache
 
 
@@ -1418,20 +1451,20 @@ def _core_step_jax(
         x_step = x_step + jnp.asarray(0.25, dtype=x_step.dtype) * g_msg * prev_state
 
     c1, h1 = _shortconv_step_jax(rms_norm(x_step + step_emb, p["n_c1_in"]["weight"]), p["conv1"], loop_cache["conv1"])
-    x = x_step + rms_norm(c1, p["n_c1_out"]["weight"])
+    x = x_step + _opt_norm(c1, p, "n_c1_out")
     new_lc = {"conv1": h1}
     if "conv2" in p:
         c2, h2 = _shortconv_step_jax(rms_norm(x, p["n_c2_in"]["weight"]), p["conv2"], loop_cache["conv2"])
-        x = x + rms_norm(c2, p["n_c2_out"]["weight"])
+        x = x + _opt_norm(c2, p, "n_c2_out")
         new_lc["conv2"] = h2
     sa, swa_kv = _attn_step_jax(rms_norm(x, p["n_swa_in"]["weight"]), p["swa"], n_heads, swa_window, loop_cache["swa"])
-    x = x + rms_norm(sa, p["n_swa_out"]["weight"])
+    x = x + _opt_norm(sa, p, "n_swa_out")
     new_lc["swa"] = swa_kv
     moe_out, cur_probs = _moe_step_single_jax(
         rms_norm(x, p["n_moe_in"]["weight"]), step_emb, p["moe"], s,
         alpha=alpha, top_k=top_k, prev_probs=prev_probs,
     )
-    x = x + rms_norm(moe_out, p["n_moe_out"]["weight"])
+    x = x + _opt_norm(moe_out, p, "n_moe_out")
     return x, cur_probs, new_lc
 
 

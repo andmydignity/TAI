@@ -94,18 +94,23 @@ class FoldableFFN(nn.Module):
     Eğitimde 3 katmanlı: W1 -> SiLU -> W2 -> (alpha*SiLU + (1-alpha)*I) -> W3
     Eğitim sonunda (alpha=0): W_down = W3 @ W2 ile SIFIR KAYIPLA 2 katmana katlanır!
     """
-    def __init__(self, d_model: int, d_hidden: int):
+    def __init__(self, d_model: int, d_hidden: int, foldable: bool = True):
         super().__init__()
         self.d_model = d_model
         self.d_hidden = d_hidden
-        self.anneal = 1.0
-        self.folded = False
-        self.register_buffer("anneal_t", torch.tensor(1.0, dtype=torch.float32), persistent=False)
+        self.anneal = 1.0 if foldable else 0.0
+        self.folded = not foldable
+        self.register_buffer("anneal_t", torch.tensor(self.anneal, dtype=torch.float32), persistent=False)
 
         self.w1 = QADLinear(d_model, d_hidden, bias=False)
-        self.w2 = QADLinear(d_hidden, d_hidden, bias=False)
-        self.w3 = QADLinear(d_hidden, d_model, bias=False)
-        self.w_down_folded = None
+        if foldable:
+            self.w2 = QADLinear(d_hidden, d_hidden, bias=False)
+            self.w3 = QADLinear(d_hidden, d_model, bias=False)
+            self.w_down_folded = None
+        else:
+            self.w2 = None
+            self.w3 = None
+            self.w_down_folded = QADLinear(d_hidden, d_model, bias=False)
 
     def _apply(self, fn):
         super()._apply(fn)
@@ -356,6 +361,7 @@ class HierarchicalLoopedMoE(nn.Module):
         bias_lr: float = 5e-3,
         use_dual_stream: bool = True,
         detach_input: bool = True,
+        foldable_ffn: bool = True,
     ):
         super().__init__()
         self.d_model = d_model
@@ -368,7 +374,7 @@ class HierarchicalLoopedMoE(nn.Module):
         self.fp4_qad = False
 
         # Shared Manager: 3 -> 2 Matris Katlamalı temiz global gradyan omurgası
-        self.shared_manager = FoldableFFN(d_model, d_expert)
+        self.shared_manager = FoldableFFN(d_model, d_expert, foldable=foldable_ffn)
 
         # Cosine-Normalized Router + Learnable Scale (sınırlı logit -> dengeli bias & cooldown!)
         self.router = QADLinear(d_model * 2, num_experts, bias=False)
@@ -509,15 +515,16 @@ class HierarchicalLoopedMoE(nn.Module):
 # 6. Prelude / Postlude Bloğu (Global Attention + Sandwich Norm + Foldable FFN)
 # =========================================================
 class GlobalSandwichBlock(nn.Module):
-    def __init__(self, d_model: int, n_heads: int, d_ff: int, max_seq: int):
+    def __init__(self, d_model: int, n_heads: int, d_ff: int, max_seq: int,
+                 use_post_norm: bool = True, foldable_ffn: bool = True):
         super().__init__()
         self.pre_norm1 = RMSNorm(d_model)
         self.attn = HeadWiseGatedAttention(d_model, n_heads, max_seq=max_seq, window_size=None)
-        self.post_norm1 = RMSNorm(d_model)
+        self.post_norm1 = RMSNorm(d_model) if use_post_norm else nn.Identity()
 
         self.pre_norm2 = RMSNorm(d_model)
-        self.ffn = FoldableFFN(d_model, d_ff)
-        self.post_norm2 = RMSNorm(d_model)
+        self.ffn = FoldableFFN(d_model, d_ff, foldable=foldable_ffn)
+        self.post_norm2 = RMSNorm(d_model) if use_post_norm else nn.Identity()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x + self.post_norm1(self.attn(self.pre_norm1(x)))
@@ -547,18 +554,19 @@ class LoopedCoreBlock(nn.Module):
     def __init__(self, d_model: int, n_heads: int, d_expert: int, num_experts: int,
                  top_k: int, max_patches: int, swa_window: int = 32,
                  use_second_conv: bool = True, use_cross_pass_gate: bool = True,
-                 detach_moe_input: bool = True):
+                 detach_moe_input: bool = True, use_post_norm: bool = True,
+                 foldable_ffn: bool = True):
         super().__init__()
         # 1) Gated ShortConv #1 (cache'siz)
         self.n_c1_in = RMSNorm(d_model)
         self.conv1 = GatedShortConvLayer(d_model, kernel_size=7)
-        self.n_c1_out = RMSNorm(d_model)
+        self.n_c1_out = RMSNorm(d_model) if use_post_norm else nn.Identity()
 
         # 2) Opsiyonel Gated ShortConv #2 (v1.1 açık, v2 sadeleştirmede kapalı)
         if use_second_conv:
             self.n_c2_in = RMSNorm(d_model)
             self.conv2 = GatedShortConvLayer(d_model, kernel_size=7)
-            self.n_c2_out = RMSNorm(d_model)
+            self.n_c2_out = RMSNorm(d_model) if use_post_norm else nn.Identity()
         else:
             self.n_c2_in = None
             self.conv2 = None
@@ -567,16 +575,16 @@ class LoopedCoreBlock(nn.Module):
         # 3) Dar SWA (Global KV-Cache YOK!)
         self.n_swa_in = RMSNorm(d_model)
         self.swa = HeadWiseGatedAttention(d_model, n_heads, max_seq=max_patches, window_size=swa_window)
-        self.n_swa_out = RMSNorm(d_model)
+        self.n_swa_out = RMSNorm(d_model) if use_post_norm else nn.Identity()
 
         # Hiyerarşik Triton Sparse MoE
         self.n_moe_in = RMSNorm(d_model)
         self.moe = HierarchicalLoopedMoE(
             d_model, d_expert, num_experts=num_experts, top_k=top_k,
             cooldown_lambda=0.4, bias_lr=5e-3, use_dual_stream=True,
-            detach_input=detach_moe_input,
+            detach_input=detach_moe_input, foldable_ffn=foldable_ffn,
         )
-        self.n_moe_out = RMSNorm(d_model)
+        self.n_moe_out = RMSNorm(d_model) if use_post_norm else nn.Identity()
 
         # Opsiyonel Cross-Pass Message Gate (v1.1 açık, v2 sadeleştirmede kapalı)
         self.cross_pass_gate = QADLinear(d_model * 2, d_model, bias=False) if use_cross_pass_gate else None

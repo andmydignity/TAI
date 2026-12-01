@@ -24,7 +24,7 @@ def compute_m_cap(seq_len: int, target_ratio: float, cap_factor: float = 1.5, al
 
 @dataclass
 class TAISLMv2Config:
-    """TAI-SLM v2 mimari yapılandırması (H-Net Dynamic Chunking + 2-Tur Looped MoE + 3->2 Fold + Byte-MTP)."""
+    """TAI-SLM v2 mimari yapılandırması (H-Net Dynamic Chunking + 2-Tur Looped MoE + Plain 2L-FFN + Pre-Norm + Byte/Chunk-MTP)."""
     vocab_size: int = 256
     seq_len: int = 512
     target_ratios: tuple = (4.0,)
@@ -45,6 +45,8 @@ class TAISLMv2Config:
     use_second_conv: bool = False
     use_cross_pass_gate: bool = False
     detach_moe_input: bool = False
+    use_post_norm: bool = False
+    use_foldable_ffn: bool = False
 
     def __post_init__(self):
         if isinstance(self.target_ratios, str):
@@ -62,13 +64,13 @@ class TAISLMv2Config:
 
 
 class LocalConvBlock(nn.Module):
-    """Sıfır yerel KV-Cache ile causal GatedShortConv (k=7) + FoldableFFN (3->2)."""
-    def __init__(self, d_model: int, kernel_size: int = 7):
+    """Sıfır yerel KV-Cache ile causal GatedShortConv (k=7) + Plain 2L-FFN (opsiyonel 3->2 Fold)."""
+    def __init__(self, d_model: int, kernel_size: int = 7, foldable_ffn: bool = False):
         super().__init__()
         self.n1 = RMSNorm(d_model)
         self.conv = GatedShortConvLayer(d_model, kernel_size=kernel_size)
         self.n2 = RMSNorm(d_model)
-        self.ffn = FoldableFFN(d_model, d_model * 2)
+        self.ffn = FoldableFFN(d_model, d_model * 2, foldable=foldable_ffn)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x + self.conv(self.n1(x))
@@ -120,7 +122,7 @@ class ChunkRouter(nn.Module):
 
 
 class GlobalBackbone(nn.Module):
-    """v2 Global Omurga: Prelude (1. KV) -> 2-Tur Looped MoE Core (1xShortConv + Dar SWA, 0 Global KV) -> Postlude (2. KV)."""
+    """v2 Global Omurga (Pre-Norm + Plain 2L-FFN): Prelude (1. KV) -> 2-Tur Looped MoE Core (1xShortConv + Dar SWA, 0 Global KV) -> Postlude (2. KV)."""
     def __init__(
         self,
         d_global: int,
@@ -133,11 +135,16 @@ class GlobalBackbone(nn.Module):
         use_second_conv: bool = False,
         use_cross_pass_gate: bool = False,
         detach_moe_input: bool = False,
+        use_post_norm: bool = False,
+        foldable_ffn: bool = False,
     ):
         super().__init__()
         self.d_global = d_global
         self.num_loops = num_loops
-        self.prelude = GlobalSandwichBlock(d_global, n_heads, d_ff=d_expert, max_seq=max_chunks)
+        self.prelude = GlobalSandwichBlock(
+            d_global, n_heads, d_ff=d_expert, max_seq=max_chunks,
+            use_post_norm=use_post_norm, foldable_ffn=foldable_ffn,
+        )
         self.step_emb = nn.Embedding(num_loops, d_global)
         self.core = LoopedCoreBlock(
             d_model=d_global,
@@ -150,8 +157,13 @@ class GlobalBackbone(nn.Module):
             use_second_conv=use_second_conv,
             use_cross_pass_gate=use_cross_pass_gate,
             detach_moe_input=detach_moe_input,
+            use_post_norm=use_post_norm,
+            foldable_ffn=foldable_ffn,
         )
-        self.postlude = GlobalSandwichBlock(d_global, n_heads, d_ff=d_expert, max_seq=max_chunks)
+        self.postlude = GlobalSandwichBlock(
+            d_global, n_heads, d_ff=d_expert, max_seq=max_chunks,
+            use_post_norm=use_post_norm, foldable_ffn=foldable_ffn,
+        )
         self.global_out_norm = RMSNorm(d_global)
 
     def forward(
@@ -235,6 +247,7 @@ class HNetStage(nn.Module):
         cap_factor: float,
         local_layers: int,
         inner_module: nn.Module,
+        foldable_ffn: bool = False,
     ):
         super().__init__()
         self.d_in = d_in
@@ -243,7 +256,7 @@ class HNetStage(nn.Module):
         self.target_ratio = float(target_ratio)
         self.m_cap = compute_m_cap(max_in_len, target_ratio, cap_factor=cap_factor, align=64)
 
-        self.enc_blocks = nn.ModuleList([LocalConvBlock(d_in, kernel_size=7) for _ in range(local_layers)])
+        self.enc_blocks = nn.ModuleList([LocalConvBlock(d_in, kernel_size=7, foldable_ffn=foldable_ffn) for _ in range(local_layers)])
         self.chunk_router = ChunkRouter(d_in)
         self.enc_to_inner = QADLinear(d_in, d_inner, bias=False)
 
@@ -251,7 +264,7 @@ class HNetStage(nn.Module):
 
         self.inner_to_dec = QADLinear(d_inner, d_in, bias=False)
         self.enc_res = QADLinear(d_in, d_in, bias=False)
-        self.dec_blocks = nn.ModuleList([LocalConvBlock(d_in, kernel_size=7) for _ in range(local_layers)])
+        self.dec_blocks = nn.ModuleList([LocalConvBlock(d_in, kernel_size=7, foldable_ffn=foldable_ffn) for _ in range(local_layers)])
 
         # CUDA-Graph-safe FP32 tanı buffer'ları (senkron sadece log anında)
         self.register_buffer("last_boundary_rate", torch.tensor(1.0 / self.target_ratio, dtype=torch.float32), persistent=False)
@@ -439,7 +452,7 @@ class HNetStage(nn.Module):
 
 
 class TAISLMv2(nn.Module):
-    """TAI-SLM v2: Rekürsif H-Net Dynamic Chunking + 2-Tur Looped Sparse MoE + 3->2 Fold + Byte-MTP."""
+    """TAI-SLM v2: Rekürsif H-Net Dynamic Chunking + 2-Tur Looped Sparse MoE + Plain 2L-FFN + Pre-Norm + Byte/Chunk-MTP."""
     def __init__(
         self,
         config: TAISLMv2Config = None,
@@ -464,6 +477,8 @@ class TAISLMv2(nn.Module):
         use_second_conv: bool = None,
         use_cross_pass_gate: bool = None,
         detach_moe_input: bool = None,
+        use_post_norm: bool = None,
+        use_foldable_ffn: bool = None,
     ):
         super().__init__()
         if isinstance(config, TAISLMv2Config):
@@ -494,6 +509,8 @@ class TAISLMv2(nn.Module):
             use_second_conv=use_second_conv,
             use_cross_pass_gate=use_cross_pass_gate,
             detach_moe_input=detach_moe_input,
+            use_post_norm=use_post_norm,
+            use_foldable_ffn=use_foldable_ffn,
         )
         for k, v in overrides.items():
             if v is not None:
@@ -535,6 +552,8 @@ class TAISLMv2(nn.Module):
             use_second_conv=cfg.use_second_conv,
             use_cross_pass_gate=cfg.use_cross_pass_gate,
             detach_moe_input=cfg.detach_moe_input,
+            use_post_norm=cfg.use_post_norm,
+            foldable_ffn=cfg.use_foldable_ffn,
         )
 
         # İçten dışa rekürsif HNetStage sarımı
@@ -549,6 +568,7 @@ class TAISLMv2(nn.Module):
                 cap_factor=cfg.cap_factor,
                 local_layers=cfg.local_layers,
                 inner_module=inner,
+                foldable_ffn=cfg.use_foldable_ffn,
             )
             built_stages.append(st)
             inner = st

@@ -1,7 +1,7 @@
 """
 TAI-SLM v1.1 & v2 Saf JAX / XLA (TPU v6e / GPU / CPU) Pretraining Scripti.
 - Sıfır PyTorch / Triton / Flax / Optax bağımlılığı.
-- 2-Fazlı @jax.jit (Faz 1: 3-Katmanlı [3L] -> alpha==0.0 fiziksel katlama -> Faz 2: [F]).
+- Tek-Fazlı v2 (Plain 2L + Pre-Norm) veya 2-Fazlı katlamalı @jax.jit.
 """
 
 import os
@@ -117,6 +117,9 @@ def parse_args():
     p.add_argument("--chunk-mtp-weight", type=float, default=0.20)
     p.add_argument("--chunk-mtp-horizons", type=int, default=2)
     p.add_argument("--chunk-mtp-bytes", type=int, default=4)
+    p.add_argument("--mtp-depth", type=int, default=3)
+    p.add_argument("--post-norm", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--fold", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--steps", type=int, default=1500)
     p.add_argument("--batch-size", type=int, default=24)
     p.add_argument("--seq-len", type=int, default=512)
@@ -157,10 +160,12 @@ def main():
             num_experts=args.num_experts,
             top_k=2,
             num_loops=2,
-            mtp_depth=3,
+            mtp_depth=args.mtp_depth,
             chunk_mtp_weight=args.chunk_mtp_weight,
             chunk_mtp_horizons=args.chunk_mtp_horizons,
             chunk_mtp_bytes=args.chunk_mtp_bytes,
+            use_post_norm=args.post_norm,
+            use_foldable_ffn=args.fold,
         )
     else:
         cfg_in = JaxV1Config(
@@ -201,11 +206,15 @@ def main():
             else ""
         )
         conv_tag = "2x" if cfg.use_second_conv else "1x"
-        print(f"Model        : TAI-SLM v2 JAX (H-Net ratios={cfg.target_ratios}, M_cap={caps}, seq={seq_len}, T=2 Loop, {conv_tag}ShortConv+SWA, 8E Top-2{cmtp_hdr})")
+        norm_tag = "SandwichNorm" if cfg.use_post_norm else "PreNorm"
+        ffn_tag = "3->2 Fold" if cfg.use_foldable_ffn else "2L-FFN"
+        mtp_tag = "Byte-MTP" if cfg.mtp_depth > 1 else "NoByteMTP"
+        print(f"Model        : TAI-SLM v2 JAX (H-Net ratios={cfg.target_ratios}, M_cap={caps}, seq={seq_len}, T=2 Loop, {conv_tag}ShortConv+SWA, 8E Top-2, {mtp_tag}{cmtp_hdr}, {norm_tag}, {ffn_tag})")
     else:
         print(f"Model        : TAI-SLM v1.1 JAX ({cfg.patch_size}B BLT, seq={seq_len}, T=2 Loop, 8E Top-2)")
     print(f"Eğitim Param : {params_before/1e6:.2f}M (Muon: {n_muon/1e6:.2f}M @ 4B/p | AdamW: {n_adam/1e6:.2f}M @ 8B/p) | BF16: {mb_before:.2f} MB")
-    print(f"Optimizer    : JAX BF16SRMuonHybrid (SR=ON) | 2-Fazlı @jax.jit | Steps: {max_steps}")
+    jit_phase = "Tek-Fazlı @jax.jit (Baştan 2L [F])" if (is_v2 and not cfg.use_foldable_ffn) else "2-Fazlı @jax.jit"
+    print(f"Optimizer    : JAX BF16SRMuonHybrid (SR=ON) | {jit_phase} | Steps: {max_steps}")
     print("-" * 98, flush=True)
 
     @jax.jit
@@ -255,7 +264,7 @@ def main():
     warmup_steps = min(60, max(1, max_steps // 10))
     log_every = max(1, max_steps // 6)
 
-    is_folded = False
+    is_folded = bool(is_v2 and (not cfg.use_foldable_ffn))
     fold_step = None
     fold_err = 0.0
     params_after = params_before
@@ -272,15 +281,18 @@ def main():
 
     try:
         for step in range(1, max_steps + 1):
-            fold_s1 = int(max_steps * (0.40 if is_v2 else 0.25))
-            fold_s2 = int(max_steps * (0.85 if is_v2 else 0.80))
-            if step <= fold_s1:
-                alpha = 1.0
-            elif step < fold_s2:
-                prog_a = (step - fold_s1) / max(1, fold_s2 - fold_s1)
-                alpha = 0.5 * (1.0 + math.cos(math.pi * prog_a))
-            else:
+            if is_v2 and (not cfg.use_foldable_ffn):
                 alpha = 0.0
+            else:
+                fold_s1 = int(max_steps * (0.40 if is_v2 else 0.25))
+                fold_s2 = int(max_steps * (0.85 if is_v2 else 0.80))
+                if step <= fold_s1:
+                    alpha = 1.0
+                elif step < fold_s2:
+                    prog_a = (step - fold_s1) / max(1, fold_s2 - fold_s1)
+                    alpha = 0.5 * (1.0 + math.cos(math.pi * prog_a))
+                else:
+                    alpha = 0.0
 
             if alpha == 0.0 and not is_folded:
                 if interval_active:
@@ -314,7 +326,7 @@ def main():
                 min_ratio = min_lr / max_lr
                 lr_scale = min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * prog))
 
-            if is_folded and args.fold_warmup > 0:
+            if is_folded and fold_step is not None and args.fold_warmup > 0:
                 since_fold = step - fold_step
                 if since_fold < args.fold_warmup:
                     lr_scale *= 0.3 + 0.7 * ((since_fold + 1) / args.fold_warmup)
@@ -377,7 +389,10 @@ def main():
 
     val_loss, val_bpb, val_ppl, ldiff = evaluate(params, state, 0.0, args.eval_iters)
     print("-" * 98)
-    fold_info = f"Step {fold_step}" if fold_step is not None else "Eğitim Sonu"
+    if is_v2 and (not cfg.use_foldable_ffn):
+        fold_info = "Yok (Baştan 2L)"
+    else:
+        fold_info = f"Step {fold_step}" if fold_step is not None else "Eğitim Sonu"
     print(f"FİNAL ÖZET (JAX Katlama: {fold_info}, Fold Max Err BF16: {fold_err:.4f})")
     print(f"Parametreler : {params_before/1e6:.2f}M ({mb_before:.2f} MB)  -->  {params_after/1e6:.2f}M ({mb_after:.2f} MB)  [-{(1 - params_after/params_before)*100:.1f}%]")
     print(f"Katlanmış Final Val: Loss={val_loss:.4f} | BPB={val_bpb:.2f} | PPL={val_ppl:.2f} | Tur1-Tur2 Farkı={ldiff:.3f}")

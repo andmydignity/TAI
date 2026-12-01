@@ -64,14 +64,19 @@ def test_fp32_parity():
     if torch.cuda.is_available():
         devices.append(torch.device("cuda"))
 
+    modes = [
+        ("2L-PreNorm", {}, False),
+        ("3L-PN", {"use_post_norm": True, "use_foldable_ffn": True}, False),
+        ("F-PN", {"use_post_norm": True, "use_foldable_ffn": True}, True),
+    ]
     for label, kw in configs:
-        for folded in (False, True):
-            fold_tag = "F" if folded else "3L"
+        for fold_tag, extra_kw, folded in modes:
+            cfg_kw = dict(kw, **extra_kw)
             for dev in devices:
                 torch.manual_seed(42)
                 idx = torch.tensor([idx_np], dtype=torch.long, device=dev)
-                m = build_model("v2", TAISLMv2Config(**kw)).to(device=dev, dtype=torch.float32)
-                m.set_fold_anneal(0.0 if folded else 0.7)
+                m = build_model("v2", TAISLMv2Config(**cfg_kw)).to(device=dev, dtype=torch.float32)
+                m.set_fold_anneal(0.0 if (folded or not m.config.use_foldable_ffn) else 0.7)
                 if folded:
                     m.fold_all()
                 m.eval()
@@ -140,6 +145,10 @@ def test_ckpt_parity_and_benchmarks():
         cfg_dict["use_second_conv"] = True
     if "use_cross_pass_gate" not in cfg_dict and any(".core.cross_pass_gate." in k for k in ckpt["model"]):
         cfg_dict["use_cross_pass_gate"] = True
+    if "use_post_norm" not in cfg_dict and any(".post_norm1." in k for k in ckpt["model"]):
+        cfg_dict["use_post_norm"] = True
+    if "use_foldable_ffn" not in cfg_dict and any(".ffn.w2." in k for k in ckpt["model"]):
+        cfg_dict["use_foldable_ffn"] = True
     cfg = TAISLMv2Config(**cfg_dict)
 
     # 3a) GPU BF16 Parite (prefill 512 + 256 step vs parallel 768)

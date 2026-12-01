@@ -188,3 +188,14 @@ Autoregressive byte üretiminde her yeni gelen byte için:
    * v2'nin sabit `(B, M_cap, D)` şekilleri değişmeden **128/256 MXU hizalamasıyla** `@jax.jit`'e taşınır.
    * Triton kernel'larının JAX karşılıkları: `triton_sparse_moe` → **`jax.lax.ragged_dot`** (+ `stop_gradient`), `triton_causal_ema_scan` → **`jax.lax.associative_scan`** (paralel log-derinlikli $O(\log M_{\text{cap}})$ tarama!), `BF16SRMuonHybrid` → `jax.lax.bitcast_convert_type` + `jax.random.bits`.
    * TPU v6e'de eğitilen ağırlıkların lokal RTX 3050 / edge cihazlarda PyTorch `tai_slm` (`v1` veya `v2`) ile doğrudan çalışması ve FP4 QAD'a alınabilmesi için iki yönlü checkpoint çevirici eklenir.
+
+---
+
+## Yapılacaklar (Gelecek Yol Haritası)
+
+- [ ] **Multimodal Enjeksiyon (`prefix_embeds` → `GlobalBackbone`):**
+  - `GlobalBackbone` girişine opsiyonel `prefix_embeds: (B, P_mm, d_global)` desteği eklenerek byte-level `LocalEncoder`'ı hiç yormadan doğrudan semantik chunk düzeyine görsel/ses token'ları enjekte edilecek.
+  - Dondurulmuş hazır bir encoder (**Görüntü:** `SigLIP` / `MobileCLIP`; **Ses:** `Whisper-tiny` encoder) + hafif 2-katmanlı MLP projektör (`d_enc → d_global`, `~0.5M` param) ile iki aşamalı hizalama:
+    1. **Stage-1 (Projektör Hizalama):** Encoder ve `TAI-SLM v2` dondurulur, yalnızca MLP köprü açık HF streaming setleriyle (`LLaVA-Pretrain`, `the_cauldron`, `pixmo-cap`, `librispeech_asr` / `common_voice` / `fleurs`) hizalanır.
+    2. **Stage-2 (Uçtan Uca İnce Ayar):** `TAI-SLM v2` açılarak VQA / captioning / ASR ince ayarı yapılır.
+

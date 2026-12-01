@@ -59,13 +59,31 @@ def parse_args():
     p.add_argument("--fold", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--steps", type=int, default=1500)
     p.add_argument("--batch-size", type=int, default=24)
+    p.add_argument("--grad-accum", type=int, default=1)
     p.add_argument("--seq-len", type=int, default=512)
+    p.add_argument("--preset", choices=["5m", "19m", "36m", "61m", "101m"], default=None)
+    p.add_argument("--d-local", type=int, default=None)
+    p.add_argument("--d-global", type=int, default=None)
+    p.add_argument("--n-heads", type=int, default=None)
+    p.add_argument("--d-expert", type=int, default=None)
+    p.add_argument("--num-experts", type=int, default=None)
+    p.add_argument("--top-k", type=int, default=2)
+    p.add_argument("--num-loops", type=int, default=2)
     p.add_argument("--gen-bytes", type=int, default=360)
     p.add_argument("--fold-warmup", type=int, default=25)
     p.add_argument("--no-cuda-graph", action="store_true")
     p.add_argument("--data", type=str, default=os.path.join(REPO_ROOT, "data", "tinystories_full_eos.bin"))
     p.add_argument("--ckpt", type=str, default=None)
     return p.parse_args()
+
+
+PRESETS = {
+    "5m":   dict(d_local=192, d_global=256,  n_heads=4,  d_expert=512,  num_experts=8),
+    "19m":  dict(d_local=256, d_global=512,  n_heads=8,  d_expert=1024, num_experts=8),
+    "36m":  dict(d_local=320, d_global=640,  n_heads=8,  d_expert=1280, num_experts=12),
+    "61m":  dict(d_local=384, d_global=768,  n_heads=12, d_expert=1536, num_experts=16),
+    "101m": dict(d_local=384, d_global=768,  n_heads=12, d_expert=2048, num_experts=24),
+}
 
 
 def main():
@@ -76,10 +94,18 @@ def main():
     seq_len = args.seq_len
     patch_size = args.patch_size
     batch_size = args.batch_size
+    grad_accum = max(1, int(args.grad_accum))
     max_steps = args.steps
     max_lr = 2.5e-3
     min_lr = 2e-4
     use_cuda_graph = (not args.no_cuda_graph) and (device.type == "cuda")
+
+    base = PRESETS[args.preset] if args.preset is not None else PRESETS["5m"]
+    d_local = args.d_local if args.d_local is not None else base["d_local"]
+    d_global = args.d_global if args.d_global is not None else base["d_global"]
+    n_heads = args.n_heads if args.n_heads is not None else base["n_heads"]
+    d_expert = args.d_expert if args.d_expert is not None else base["d_expert"]
+    num_experts = args.num_experts if args.num_experts is not None else base["num_experts"]
 
     is_v2 = args.model == "v2"
     if is_v2:
@@ -88,13 +114,13 @@ def main():
             seq_len=seq_len,
             target_ratios=args.target_ratios,
             ratio_loss_weight=args.ratio_loss_weight,
-            d_local=192,
-            d_global=256,
-            n_heads=4,
-            d_expert=512,
-            num_experts=8,
-            top_k=2,
-            num_loops=2,
+            d_local=d_local,
+            d_global=d_global,
+            n_heads=n_heads,
+            d_expert=d_expert,
+            num_experts=num_experts,
+            top_k=args.top_k,
+            num_loops=args.num_loops,
             mtp_depth=args.mtp_depth,
             chunk_mtp_weight=args.chunk_mtp_weight,
             chunk_mtp_horizons=args.chunk_mtp_horizons,
@@ -107,13 +133,13 @@ def main():
             vocab_size=256,
             seq_len=seq_len,
             patch_size=patch_size,
-            d_local=192,
-            d_global=256,
-            n_heads=4,
-            d_expert=512,
-            num_experts=8,
-            top_k=2,
-            num_loops=2,
+            d_local=d_local,
+            d_global=d_global,
+            n_heads=n_heads,
+            d_expert=d_expert,
+            num_experts=num_experts,
+            top_k=args.top_k,
+            num_loops=args.num_loops,
             mtp_depth=3,
         )
     model = build_model(args.model, cfg).to(device=device, dtype=torch.bfloat16)
@@ -140,9 +166,9 @@ def main():
         norm_tag = "SandwichNorm" if cfg.use_post_norm else "PreNorm"
         ffn_tag = "3->2 Fold" if cfg.use_foldable_ffn else "2L-FFN"
         mtp_tag = "Byte-MTP" if cfg.mtp_depth > 1 else "NoByteMTP"
-        print(f"Model        : TAI-SLM v2 (H-Net ratios={cfg.target_ratios}, M_cap={caps}, {seq_len}B ctx, T=2 Loop, {conv_tag}ShortConv+SWA, 8E Top-2, {mtp_tag}{cmtp_hdr}, {norm_tag}, {ffn_tag})")
+        print(f"Model        : TAI-SLM v2 (H-Net ratios={cfg.target_ratios}, M_cap={caps}, {seq_len}B ctx, T={cfg.num_loops} Loop, {conv_tag}ShortConv+SWA, {cfg.num_experts}E Top-{cfg.top_k}, {mtp_tag}{cmtp_hdr}, {norm_tag}, {ffn_tag})")
     else:
-        print(f"Model        : TAI-SLM v1.1 ({patch_size}B BLT, {seq_len}B ctx, T=2 Loop, 2xShortConv+SWA, 8E Top-2, Byte-MTP)")
+        print(f"Model        : TAI-SLM v1.1 ({patch_size}B BLT, {seq_len}B ctx, T={cfg.num_loops} Loop, 2xShortConv+SWA, {cfg.num_experts}E Top-{cfg.top_k}, Byte-MTP)")
     print(f"Eğitim Param : {params_before / 1e6:.2f}M (Muon: {n_muon/1e6:.2f}M @ 4B/p | AdamW: {n_adam/1e6:.2f}M @ 8B/p) | BF16: {mb_before:.2f} MB")
     if not use_cuda_graph:
         cg_str = "OFF (Eager)"
@@ -150,7 +176,8 @@ def main():
         cg_str = "ON (Tek-Faz: Baştan 2L [F])"
     else:
         cg_str = "ON (2-Faz: [3L] + Katlanmış [F])"
-    print(f"Optimizer    : BF16SRMuonHybrid (SR=ON) | CUDA Graph: {cg_str} | Steps: {max_steps}")
+    ga_str = f" | GA: {grad_accum} (Eff: {batch_size * seq_len * grad_accum // 1024}KB/step)" if grad_accum > 1 else ""
+    print(f"Optimizer    : BF16SRMuonHybrid (SR=ON) | CUDA Graph: {cg_str}{ga_str} | Steps: {max_steps}")
     print("-" * 98, flush=True)
 
     opt = BF16SRMuonHybrid(
@@ -163,6 +190,20 @@ def main():
     static_xb = torch.empty((batch_size, seq_len), dtype=torch.long, device=device)
     static_yb = torch.empty((batch_size, seq_len), dtype=torch.long, device=device)
     static_main_loss = torch.empty((), dtype=torch.float32, device=device)
+    accum_scale = 1.0 / float(grad_accum)
+
+    def run_micro_step():
+        if is_v2:
+            _, loss, main_loss, _ = model(static_xb, static_yb, use_mtp=True, return_logits=False)
+        else:
+            _, loss, main_loss, _ = model(static_xb, static_yb, use_mtp=True)
+        static_main_loss.add_(main_loss, alpha=accum_scale)
+        (loss * accum_scale).backward()
+
+    def run_opt_step():
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        model.update_moe_biases()
 
     def run_eager_step():
         opt.zero_grad(set_to_none=False)
@@ -178,7 +219,7 @@ def main():
 
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats()
-    bytes_per_step = batch_size * seq_len
+    bytes_per_step = batch_size * seq_len * grad_accum
     warmup_steps = min(60, max(1, max_steps // 10))
     log_every = max(1, max_steps // 6)
 
@@ -189,6 +230,8 @@ def main():
     mb_after = mb_before
 
     graph = None
+    graph_micro = None
+    graph_opt = None
     graph_stream = torch.cuda.Stream() if use_cuda_graph else None
     eager_steps_left = 3 if use_cuda_graph else 0
     train_time = 0.0
@@ -224,6 +267,8 @@ def main():
                 if use_cuda_graph:
                     torch.cuda.synchronize()
                     graph = None
+                    graph_micro = None
+                    graph_opt = None
                     opt.set_graph_mode(False)
 
                 model.set_fold_anneal(0.0)
@@ -280,27 +325,82 @@ def main():
                 interval_t0 = time.perf_counter()
                 interval_active = True
 
-            xb, yb = prefetcher.next()
-            static_xb.copy_(xb, non_blocking=True)
-            static_yb.copy_(yb, non_blocking=True)
+            if grad_accum == 1:
+                xb, yb = prefetcher.next()
+                static_xb.copy_(xb, non_blocking=True)
+                static_yb.copy_(yb, non_blocking=True)
 
-            if not use_cuda_graph:
-                run_eager_step()
-            elif eager_steps_left > 0:
-                graph_stream.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(graph_stream):
+                if not use_cuda_graph:
                     run_eager_step()
-                torch.cuda.current_stream().wait_stream(graph_stream)
-                eager_steps_left -= 1
-            else:
-                if graph is None:
-                    torch.cuda.synchronize()
-                    opt.set_graph_mode(True)
-                    graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(graph, stream=graph_stream):
+                elif eager_steps_left > 0:
+                    graph_stream.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(graph_stream):
                         run_eager_step()
-                    print(f">>> Step {step}: CUDA Graph yakalandı ({'Katlanmış [F]' if is_folded else '3-Katmanlı [3L]'})!", flush=True)
-                graph.replay()
+                    torch.cuda.current_stream().wait_stream(graph_stream)
+                    eager_steps_left -= 1
+                else:
+                    if graph is None:
+                        torch.cuda.synchronize()
+                        opt.set_graph_mode(True)
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph, stream=graph_stream):
+                            run_eager_step()
+                        print(f">>> Step {step}: CUDA Graph yakalandı ({'Katlanmış [F]' if is_folded else '3-Katmanlı [3L]'})!", flush=True)
+                    graph.replay()
+            else:
+                if (not use_cuda_graph) or eager_steps_left > 0:
+                    if use_cuda_graph:
+                        graph_stream.wait_stream(torch.cuda.current_stream())
+                        ctx = torch.cuda.stream(graph_stream)
+                    else:
+                        from contextlib import nullcontext
+                        ctx = nullcontext()
+                    with ctx:
+                        opt.zero_grad(set_to_none=False)
+                        static_main_loss.zero_()
+                        for _ in range(grad_accum):
+                            xb, yb = prefetcher.next()
+                            static_xb.copy_(xb, non_blocking=True)
+                            static_yb.copy_(yb, non_blocking=True)
+                            run_micro_step()
+                        run_opt_step()
+                    if use_cuda_graph:
+                        torch.cuda.current_stream().wait_stream(graph_stream)
+                        eager_steps_left -= 1
+                else:
+                    if graph_micro is None:
+                        torch.cuda.synchronize()
+                        opt.set_graph_mode(True)
+                        opt.zero_grad(set_to_none=False)
+                        static_main_loss.zero_()
+                        xb, yb = prefetcher.next()
+                        static_xb.copy_(xb, non_blocking=True)
+                        static_yb.copy_(yb, non_blocking=True)
+                        graph_micro = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph_micro, stream=graph_stream):
+                            run_micro_step()
+                        # İlk mikro-batch yakalamada işlendi; kalan grad_accum-1 mikro-batch'i tamamla
+                        for _ in range(grad_accum - 1):
+                            xb, yb = prefetcher.next()
+                            static_xb.copy_(xb, non_blocking=True)
+                            static_yb.copy_(yb, non_blocking=True)
+                            graph_micro.replay()
+                        # _accum_steps tüm grad_accum mikro-batch'lerini yansıtsın (graph_opt doğru bölsün)
+                        if hasattr(model, "core") and hasattr(model.core, "moe") and model.core.moe._accum_steps > 0:
+                            model.core.moe._accum_steps *= grad_accum
+                        graph_opt = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph_opt, stream=graph_stream):
+                            run_opt_step()
+                        print(f">>> Step {step}: CUDA Graph yakalandı (GA={grad_accum}, {'Katlanmış [F]' if is_folded else '3-Katmanlı [3L]'})!", flush=True)
+                    else:
+                        opt.zero_grad(set_to_none=False)
+                        static_main_loss.zero_()
+                        for _ in range(grad_accum):
+                            xb, yb = prefetcher.next()
+                            static_xb.copy_(xb, non_blocking=True)
+                            static_yb.copy_(yb, non_blocking=True)
+                            graph_micro.replay()
+                        graph_opt.replay()
 
             if step > 4:
                 timed_steps += 1
@@ -364,8 +464,8 @@ def main():
     steady_bps = (timed_steps * bytes_per_step) / train_time if train_time > 0 else 0.0
     print(f"Saf Eğitim Hızı (Step 5..{max_steps}): {steady_bps/1000:.1f}k B/s ({train_time:.2f}s / {timed_steps} step)")
     print(f"MoE Dynamic Bias: {[round(b, 3) for b in model.core.moe.expert_bias.tolist()]}")
-    load_pct = [round(v / 2.0 * 100.0, 1) for v in model.core.moe.last_expert_load.tolist()]
-    print(f"MoE Uzman Yükü  : {load_pct}  (İdeal = %12.5 her uzman)")
+    load_pct = [round(v / float(cfg.top_k) * 100.0, 1) for v in model.core.moe.last_expert_load.tolist()]
+    print(f"MoE Uzman Yükü  : {load_pct}  (İdeal = %{100.0/cfg.num_experts:.1f} her uzman)")
 
     if args.ckpt is not None:
         ckpt_path = args.ckpt

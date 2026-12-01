@@ -52,10 +52,11 @@ def get_batch_np(data_mm: np.ndarray, batch_size: int, seq_len: int, rng: np.ran
 
 class AsyncNumpyPrefetcher:
     """CPU thread'i ile np.memmap'ten arka planda batch hazırlayıp jax.device_put ile besler."""
-    def __init__(self, data_mm: np.ndarray, batch_size: int, seq_len: int, seed: int = 42, prefetch_count: int = 3):
+    def __init__(self, data_mm: np.ndarray, batch_size: int, seq_len: int, grad_accum: int = 1, seed: int = 42, prefetch_count: int = 3):
         self.data_mm = data_mm
         self.batch_size = batch_size
         self.seq_len = seq_len
+        self.grad_accum = max(1, int(grad_accum))
         self.rng = np.random.default_rng(seed)
         self.q = queue.Queue(maxsize=prefetch_count)
         self._stop = False
@@ -64,7 +65,10 @@ class AsyncNumpyPrefetcher:
 
     def _worker(self):
         while not self._stop:
-            x_np, y_np = get_batch_np(self.data_mm, self.batch_size, self.seq_len, self.rng)
+            x_np, y_np = get_batch_np(self.data_mm, self.batch_size * self.grad_accum, self.seq_len, self.rng)
+            if self.grad_accum > 1:
+                x_np = x_np.reshape(self.grad_accum, self.batch_size, self.seq_len)
+                y_np = y_np.reshape(self.grad_accum, self.batch_size, self.seq_len)
             item = (jax.device_put(x_np), jax.device_put(y_np))
             while not self._stop:
                 try:
@@ -122,12 +126,15 @@ def parse_args():
     p.add_argument("--fold", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--steps", type=int, default=1500)
     p.add_argument("--batch-size", type=int, default=24)
+    p.add_argument("--grad-accum", type=int, default=1)
     p.add_argument("--seq-len", type=int, default=512)
     p.add_argument("--d-local", type=int, default=192)
     p.add_argument("--d-global", type=int, default=256)
     p.add_argument("--n-heads", type=int, default=4)
     p.add_argument("--d-expert", type=int, default=512)
     p.add_argument("--num-experts", type=int, default=8)
+    p.add_argument("--top-k", type=int, default=2)
+    p.add_argument("--num-loops", type=int, default=2)
     p.add_argument("--fold-warmup", type=int, default=25)
     p.add_argument("--eval-iters", type=int, default=20)
     p.add_argument("--data", type=str, default=os.path.join(REPO_ROOT, "data", "tinystories_full_eos.bin"))
@@ -143,6 +150,7 @@ def main():
 
     max_steps = args.steps
     batch_size = args.batch_size
+    grad_accum = max(1, int(args.grad_accum))
     seq_len = args.seq_len
     max_lr = 2.5e-3
     min_lr = 2e-4
@@ -158,8 +166,8 @@ def main():
             n_heads=args.n_heads,
             d_expert=args.d_expert,
             num_experts=args.num_experts,
-            top_k=2,
-            num_loops=2,
+            top_k=args.top_k,
+            num_loops=args.num_loops,
             mtp_depth=args.mtp_depth,
             chunk_mtp_weight=args.chunk_mtp_weight,
             chunk_mtp_horizons=args.chunk_mtp_horizons,
@@ -177,8 +185,8 @@ def main():
             n_heads=args.n_heads,
             d_expert=args.d_expert,
             num_experts=args.num_experts,
-            top_k=2,
-            num_loops=2,
+            top_k=args.top_k,
+            num_loops=args.num_loops,
             mtp_depth=3,
         )
 
@@ -209,23 +217,47 @@ def main():
         norm_tag = "SandwichNorm" if cfg.use_post_norm else "PreNorm"
         ffn_tag = "3->2 Fold" if cfg.use_foldable_ffn else "2L-FFN"
         mtp_tag = "Byte-MTP" if cfg.mtp_depth > 1 else "NoByteMTP"
-        print(f"Model        : TAI-SLM v2 JAX (H-Net ratios={cfg.target_ratios}, M_cap={caps}, seq={seq_len}, T=2 Loop, {conv_tag}ShortConv+SWA, 8E Top-2, {mtp_tag}{cmtp_hdr}, {norm_tag}, {ffn_tag})")
+        print(f"Model        : TAI-SLM v2 JAX (H-Net ratios={cfg.target_ratios}, M_cap={caps}, seq={seq_len}, T={cfg.num_loops} Loop, {conv_tag}ShortConv+SWA, {cfg.num_experts}E Top-{cfg.top_k}, {mtp_tag}{cmtp_hdr}, {norm_tag}, {ffn_tag})")
     else:
-        print(f"Model        : TAI-SLM v1.1 JAX ({cfg.patch_size}B BLT, seq={seq_len}, T=2 Loop, 8E Top-2)")
+        print(f"Model        : TAI-SLM v1.1 JAX ({cfg.patch_size}B BLT, seq={seq_len}, T={cfg.num_loops} Loop, {cfg.num_experts}E Top-{cfg.top_k})")
     print(f"Eğitim Param : {params_before/1e6:.2f}M (Muon: {n_muon/1e6:.2f}M @ 4B/p | AdamW: {n_adam/1e6:.2f}M @ 8B/p) | BF16: {mb_before:.2f} MB")
     jit_phase = "Tek-Fazlı @jax.jit (Baştan 2L [F])" if (is_v2 and not cfg.use_foldable_ffn) else "2-Fazlı @jax.jit"
-    print(f"Optimizer    : JAX BF16SRMuonHybrid (SR=ON) | {jit_phase} | Steps: {max_steps}")
+    ga_str = f" | GA: {grad_accum} (Eff: {batch_size * seq_len * grad_accum // 1024}KB/step)" if grad_accum > 1 else ""
+    print(f"Optimizer    : JAX BF16SRMuonHybrid (SR=ON) | {jit_phase}{ga_str} | Steps: {max_steps}")
     print("-" * 98, flush=True)
 
     @jax.jit
     def jit_train_step(p, s, o, xb, yb, alpha, lr_scale, step_key):
-        def _loss_fn(pr):
+        def _micro_loss(pr, x_m, y_m):
             _, total_loss, main_loss, aux = apply_jax_model(
-                args.model, pr, s, cfg, xb, targets=yb, alpha=alpha, use_mtp=True, return_loop_probs=True
+                args.model, pr, s, cfg, x_m, targets=y_m, alpha=alpha,
+                use_mtp=True, return_loop_probs=True, return_logits=(not is_v2),
             )
             return total_loss, (main_loss, aux)
 
-        (_, (main_loss, aux)), grads = jax.value_and_grad(_loss_fn, has_aux=True)(p)
+        if grad_accum == 1:
+            (_, (main_loss, aux)), grads = jax.value_and_grad(_micro_loss, has_aux=True)(p, xb, yb)
+        else:
+            init_grads = jax.tree_util.tree_map(jnp.zeros_like, p)
+            init_ml = jnp.asarray(0.0, dtype=jnp.float32)
+            init_load = jnp.zeros((cfg.num_experts,), dtype=jnp.float32)
+
+            def _accum_body(carry, micro_xy):
+                g_acc, ml_acc, load_acc = carry
+                xm, ym = micro_xy
+                (_, (ml, aux_m)), gm = jax.value_and_grad(_micro_loss, has_aux=True)(p, xm, ym)
+                g_acc = jax.tree_util.tree_map(lambda a, b: a + b, g_acc, gm)
+                return (g_acc, ml_acc + ml, load_acc + aux_m["avg_expert_load"]), aux_m
+
+            (grads_sum, ml_sum, load_sum), aux_all = jax.lax.scan(
+                _accum_body, (init_grads, init_ml, init_load), (xb, yb)
+            )
+            inv_ga = jnp.asarray(1.0 / float(grad_accum), dtype=jnp.float32)
+            grads = jax.tree_util.tree_map(lambda g: (g.astype(jnp.float32) * inv_ga).astype(g.dtype), grads_sum)
+            main_loss = ml_sum * inv_ga
+            aux = jax.tree_util.tree_map(lambda a: a[-1], aux_all)
+            aux["avg_expert_load"] = load_sum * inv_ga
+
         new_p, new_o = muon_hybrid_step(
             p, grads, o, lr_scale=lr_scale, key=step_key,
             lr=8e-3, momentum=0.95, adam_lr=max_lr, adam_betas=(0.9, 0.95),
@@ -237,7 +269,8 @@ def main():
     @jax.jit
     def jit_eval_step(p, s, xb, yb, alpha):
         _, _, main_loss, aux = apply_jax_model(
-            args.model, p, s, cfg, xb, targets=yb, alpha=alpha, use_mtp=False, return_loop_probs=True
+            args.model, p, s, cfg, xb, targets=yb, alpha=alpha,
+            use_mtp=False, return_loop_probs=True, return_logits=(not is_v2),
         )
         return main_loss, aux["loop_probs"]
 
@@ -260,7 +293,7 @@ def main():
         mean_loss = sum(losses) / len(losses)
         return mean_loss, mean_loss / math.log(2.0), math.exp(min(mean_loss, 20.0)), (sum(ldiffs) / len(ldiffs) if ldiffs else 0.0)
 
-    bytes_per_step = batch_size * seq_len
+    bytes_per_step = batch_size * seq_len * grad_accum
     warmup_steps = min(60, max(1, max_steps // 10))
     log_every = max(1, max_steps // 6)
 
@@ -275,7 +308,7 @@ def main():
     interval_active = False
     interval_t0 = 0.0
 
-    prefetcher = AsyncNumpyPrefetcher(train_mm, batch_size, seq_len, seed=42)
+    prefetcher = AsyncNumpyPrefetcher(train_mm, batch_size, seq_len, grad_accum=grad_accum, seed=42)
     last_main_loss = 0.0
     last_stage_stats = ()
 

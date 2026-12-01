@@ -201,9 +201,11 @@ def jax_sparse_moe(
     topk_ids: jnp.ndarray,
     topk_weights: jnp.ndarray,
     detach_input: bool = True,
+    valid_mask: jnp.ndarray = None,
 ) -> jnp.ndarray:
     """
     TPU MXU ve GPU için padding'siz jax.lax.ragged_dot Sparse Top-K MoE.
+    valid_mask verildiğinde sağ-dolgu (pad) token'lar çöp kovasına (E) yönlendirilip %0 FLOP ile atlanır.
     detach_input=True -> jax.lax.stop_gradient(x) (uzmanlardan alt katmana dX=0).
     """
     N, D = x.shape
@@ -212,6 +214,9 @@ def jax_sparse_moe(
 
     x_in = jax.lax.stop_gradient(x) if detach_input else x
     flat_e = topk_ids.reshape(-1)
+    if valid_mask is not None:
+        vm_flat = jnp.repeat(valid_mask.reshape(-1).astype(jnp.bool_), K)
+        flat_e = jnp.where(vm_flat, flat_e, jnp.asarray(E, dtype=flat_e.dtype))
     order = jnp.argsort(flat_e, stable=True)
     tok_idx = jnp.repeat(jnp.arange(N, dtype=jnp.int32), K)[order]
     group_sizes = jnp.bincount(flat_e, length=E).astype(jnp.int32)
@@ -220,6 +225,10 @@ def jax_sparse_moe(
     z1 = jax.lax.ragged_dot(x_sorted, W1, group_sizes, preferred_element_type=jnp.float32)
     h = jax.nn.silu(z1).astype(x.dtype)
     y_sorted = jax.lax.ragged_dot(h, W2, group_sizes, preferred_element_type=jnp.float32).astype(x.dtype)
+    if valid_mask is not None:
+        n_valid_slots = jnp.sum(group_sizes)
+        valid_sorted = jnp.arange(N * K, dtype=jnp.int32) < n_valid_slots
+        y_sorted = jnp.where(valid_sorted[:, None], y_sorted, jnp.asarray(0.0, dtype=y_sorted.dtype))
 
     y_slots = jnp.zeros_like(y_sorted).at[order].set(y_sorted).reshape(N, K, D)
     out = jnp.sum(y_slots.astype(jnp.float32) * topk_weights.astype(jnp.float32)[..., None], axis=1)
@@ -229,10 +238,21 @@ def jax_sparse_moe(
 # =========================================================
 # 2. Blok Uygulamaları (FoldableFFN, GatedAttn, Conv, Core)
 # =========================================================
+def _jax_plain_2l_ffn_raw(x: jnp.ndarray, w1: jnp.ndarray, w_down: jnp.ndarray) -> jnp.ndarray:
+    """Plain 2L-FFN: XLA remat politikasıyla h1=silu(z1) HBM'de saklanmaz."""
+    return _linear(jax.nn.silu(_linear(x, w1)), w_down)
+
+
+_jax_plain_2l_ffn = jax.checkpoint(
+    _jax_plain_2l_ffn_raw,
+    policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable,
+)
+
+
 def jax_foldable_ffn(x: jnp.ndarray, p: dict, alpha: jax.Array) -> jnp.ndarray:
-    h1 = jax.nn.silu(_linear(x, p["w1"]["weight"]))
     if "w_down_folded" in p:
-        return _linear(h1, p["w_down_folded"]["weight"])
+        return _jax_plain_2l_ffn(x, p["w1"]["weight"], p["w_down_folded"]["weight"])
+    h1 = jax.nn.silu(_linear(x, p["w1"]["weight"]))
     z2 = _linear(h1, p["w2"]["weight"])
     a = jnp.asarray(alpha, dtype=z2.dtype)
     h2 = a * jax.nn.silu(z2) + (jnp.asarray(1.0, dtype=z2.dtype) - a) * z2
@@ -328,14 +348,18 @@ def jax_hierarchical_moe(
     B, S, D = x.shape
     shared_out = jax_foldable_ffn(x, p["shared_manager"], alpha)
 
-    step_exp = jnp.broadcast_to(step_emb, (B, S, D))
-    r_in = jnp.concatenate([x, step_exp], axis=-1).astype(jnp.float32)
-    r_in = r_in * jax.lax.rsqrt(jnp.sum(r_in * r_in, axis=-1, keepdims=True) + 1e-12)
-
+    # Zero-Cat Router: (B, S, 2*D) FP32 kopyası açmadan ağırlığı [W_x, W_s] ayırıp ortak normla ölçekle
     rw = p["router"]["weight"].astype(jnp.float32)
     rw_norm = rw * jax.lax.rsqrt(jnp.sum(rw * rw, axis=-1, keepdims=True) + 1e-12)
+    w_x = rw_norm[:, :D]
+    w_s = rw_norm[:, D:]
+    xf = x.astype(jnp.float32)
+    sf = step_emb.astype(jnp.float32)
+    x_sq = jnp.sum(xf * xf, axis=-1, keepdims=True)
+    s_sq = jnp.sum(sf * sf, axis=-1, keepdims=True)
+    inv_norm = jax.lax.rsqrt(x_sq + s_sq + 1e-12)
     scale = jnp.clip(jnp.exp(p["log_scale"].astype(jnp.float32)), 1.0, 8.0)
-    raw_logits = _linear(r_in, rw_norm) * scale
+    raw_logits = (_linear(xf, w_x) + _linear(sf, w_s)) * (inv_norm * scale)
 
     sel_logits = raw_logits + s["expert_bias"].astype(jnp.float32)[None, None, :]
     if prev_probs is not None:
@@ -364,6 +388,7 @@ def jax_hierarchical_moe(
         topk_ids.reshape(B * S, top_k),
         topk_w.reshape(B * S, top_k),
         detach_input=detach_input,
+        valid_mask=valid_mask.reshape(B * S) if valid_mask is not None else None,
     )
     routed_out = routed_flat.reshape(B, S, D)
     out = shared_out + p["expert_gate"].astype(x.dtype) * routed_out
@@ -677,20 +702,80 @@ def _cross_entropy_loss(logits: jnp.ndarray, targets: jnp.ndarray) -> jnp.ndarra
     return jnp.mean(nll)
 
 
+def chunked_linear_ce_jax(
+    h: jnp.ndarray,
+    weight: jnp.ndarray,
+    targets: jnp.ndarray,
+    chunk_size: int = 1024,
+    ignore_index: int = -100,
+    k_per_row: int = 1,
+) -> jnp.ndarray:
+    """
+    HBM/VRAM-dostu Chunked Linear + Cross-Entropy (jax.lax.scan + jax.checkpoint).
+    Tam (B, L, V) FP32 logit tensörünü HBM'de açmadan main_loss, Byte-MTP ve Chunk-MTP hesaplar.
+    """
+    D = h.shape[-1]
+    h_flat = h.reshape(-1, D)
+    N = h_flat.shape[0]
+    V = weight.shape[0] // k_per_row
+    t_flat = targets.reshape(N, k_per_row)
+
+    @jax.checkpoint
+    def _chunk_nll(h_c, t_c):
+        # h_c: (C, D), t_c: (C, k_per_row)
+        logits_c = _linear(h_c, weight).astype(jnp.float32).reshape(-1, k_per_row, V)
+        valid = t_c != ignore_index
+        safe_t = jnp.where(valid, t_c, 0)
+        log_p = jax.nn.log_softmax(logits_c, axis=-1)
+        nll = -jnp.take_along_axis(log_p, safe_t[..., None], axis=-1)[..., 0]
+        vm = valid.astype(jnp.float32)
+        return jnp.sum(nll * vm), jnp.sum(vm)
+
+    if N <= chunk_size:
+        nll_sum, cnt_sum = _chunk_nll(h_flat, t_flat)
+        return nll_sum / jnp.maximum(cnt_sum, 1.0)
+
+    n_chunks = (N + chunk_size - 1) // chunk_size
+    pad = n_chunks * chunk_size - N
+    if pad > 0:
+        h_pad = jnp.concatenate([h_flat, jnp.zeros((pad, D), dtype=h_flat.dtype)], axis=0)
+        t_pad = jnp.concatenate([t_flat, jnp.full((pad, k_per_row), ignore_index, dtype=t_flat.dtype)], axis=0)
+    else:
+        h_pad = h_flat
+        t_pad = t_flat
+
+    h_chunks = h_pad.reshape(n_chunks, chunk_size, D)
+    t_chunks = t_pad.reshape(n_chunks, chunk_size, k_per_row)
+
+    def _scan_body(carry, xs):
+        acc_nll, acc_cnt = carry
+        h_c, t_c = xs
+        nll_c, cnt_c = _chunk_nll(h_c, t_c)
+        return (acc_nll + nll_c, acc_cnt + cnt_c), None
+
+    (total_nll, total_cnt), _ = jax.lax.scan(
+        _scan_body,
+        (jnp.asarray(0.0, dtype=jnp.float32), jnp.asarray(0.0, dtype=jnp.float32)),
+        (h_chunks, t_chunks),
+    )
+    return total_nll / jnp.maximum(total_cnt, 1.0)
+
+
 def _compute_losses_and_mtp(dec_norm, logits, params, targets, base_extra_loss, use_mtp: bool):
-    main_loss = _cross_entropy_loss(logits, targets)
+    lm_w = params["lm_head"]["weight"]
+    if logits is not None:
+        main_loss = _cross_entropy_loss(logits, targets)
+    else:
+        main_loss = chunked_linear_ce_jax(dec_norm, lm_w, targets, chunk_size=1024)
     loss = main_loss + base_extra_loss
     n_mtp = len(params["mtp_projs"])
     if use_mtp and n_mtp > 0:
         mtp_h = dec_norm
-        lm_w = params["lm_head"]["weight"]
         for k_idx in range(n_mtp):
             shift = k_idx + 1
             proj_w = params["mtp_projs"][str(k_idx)]["0"]["weight"]
             mtp_h = mtp_h + jax.nn.silu(_linear(mtp_h, proj_w))
-            mtp_logits = _linear(mtp_h[:, :-shift, :], lm_w)
-            mtp_targets = targets[:, shift:]
-            mtp_l = _cross_entropy_loss(mtp_logits, mtp_targets)
+            mtp_l = chunked_linear_ce_jax(mtp_h[:, :-shift, :], lm_w, targets[:, shift:], chunk_size=1024)
             loss = loss + (0.25 / float(n_mtp)) * mtp_l
     return loss, main_loss
 
@@ -918,6 +1003,7 @@ def apply_v2(
     alpha: jax.Array = 1.0,
     use_mtp: bool = True,
     return_loop_probs: bool = False,
+    return_logits: bool = True,
 ):
     alpha_arr = jnp.asarray(alpha, dtype=jnp.float32)
     h = params["byte_emb"]["weight"][idx]
@@ -941,7 +1027,7 @@ def apply_v2(
             valid_mask=None, return_loop_probs=return_loop_probs, return_chunk_info=False,
         )
     dec_norm = rms_norm(dec_h, params["out_norm"]["weight"])
-    logits = _linear(dec_norm, params["lm_head"]["weight"])
+    logits = _linear(dec_norm, params["lm_head"]["weight"]) if (return_logits or targets is None) else None
 
     loss = None
     main_loss = None
@@ -972,15 +1058,14 @@ def apply_v2(
                     break
                 proj_w = params["chunk_mtp_projs"][str(h_idx)]["0"]["weight"]
                 c_h = c_h + jax.nn.silu(_linear(c_h, proj_w))
-                c_logits = _linear(c_h[:, :-shift, :], head_w).astype(jnp.float32)
-                c_logits = c_logits.reshape(B, cur_cap - shift, K, cfg.vocab_size)
-                c_tgt = chunk_targets[:, shift:, :]
-                valid_t = c_tgt != -100
-                safe_tgt = jnp.where(valid_t, c_tgt, 0)
-                log_p = jax.nn.log_softmax(c_logits, axis=-1)
-                per_tok = -jnp.take_along_axis(log_p, safe_tgt[..., None], axis=-1)[..., 0]
-                vm = valid_t.astype(jnp.float32)
-                cmtp_h = jnp.sum(per_tok * vm) / jnp.maximum(jnp.sum(vm), 1.0)
+                cmtp_h = chunked_linear_ce_jax(
+                    c_h[:, :-shift, :],
+                    head_w,
+                    chunk_targets[:, shift:, :],
+                    chunk_size=1024,
+                    ignore_index=-100,
+                    k_per_row=K,
+                )
                 cmtp_total = cmtp_total + cmtp_h
                 active_h += 1
             if active_h > 0:
@@ -1013,10 +1098,15 @@ def apply_jax_model(
     alpha: jax.Array = 1.0,
     use_mtp: bool = True,
     return_loop_probs: bool = False,
+    return_logits: bool = True,
 ):
     ver = str(version).lower().strip()
     if ver in ("v2", "v2.0", "2"):
-        return apply_v2(params, state, cfg, idx, targets=targets, alpha=alpha, use_mtp=use_mtp, return_loop_probs=return_loop_probs)
+        return apply_v2(
+            params, state, cfg, idx,
+            targets=targets, alpha=alpha, use_mtp=use_mtp,
+            return_loop_probs=return_loop_probs, return_logits=return_logits,
+        )
     return apply_v1(params, state, cfg, idx, targets=targets, alpha=alpha, use_mtp=use_mtp, return_loop_probs=return_loop_probs)
 
 

@@ -61,12 +61,11 @@ def parse_args():
     p.add_argument("--batch-size", type=int, default=24)
     p.add_argument("--grad-accum", type=int, default=1)
     p.add_argument("--seq-len", type=int, default=512)
-    p.add_argument("--preset", choices=["5m", "19m", "36m", "61m", "101m"], default=None)
-    p.add_argument("--d-local", type=int, default=None)
-    p.add_argument("--d-global", type=int, default=None)
-    p.add_argument("--n-heads", type=int, default=None)
-    p.add_argument("--d-expert", type=int, default=None)
-    p.add_argument("--num-experts", type=int, default=None)
+    p.add_argument("--d-local", type=int, default=192)
+    p.add_argument("--d-global", type=int, default=256)
+    p.add_argument("--n-heads", type=int, default=4)
+    p.add_argument("--d-expert", type=int, default=512)
+    p.add_argument("--num-experts", type=int, default=8)
     p.add_argument("--top-k", type=int, default=2)
     p.add_argument("--num-loops", type=int, default=2)
     p.add_argument("--gen-bytes", type=int, default=360)
@@ -75,15 +74,6 @@ def parse_args():
     p.add_argument("--data", type=str, default=os.path.join(REPO_ROOT, "data", "tinystories_full_eos.bin"))
     p.add_argument("--ckpt", type=str, default=None)
     return p.parse_args()
-
-
-PRESETS = {
-    "5m":   dict(d_local=192, d_global=256,  n_heads=4,  d_expert=512,  num_experts=8),
-    "19m":  dict(d_local=256, d_global=512,  n_heads=8,  d_expert=1024, num_experts=8),
-    "36m":  dict(d_local=320, d_global=640,  n_heads=8,  d_expert=1280, num_experts=12),
-    "61m":  dict(d_local=384, d_global=768,  n_heads=12, d_expert=1536, num_experts=16),
-    "101m": dict(d_local=384, d_global=768,  n_heads=12, d_expert=2048, num_experts=24),
-}
 
 
 def main():
@@ -100,13 +90,6 @@ def main():
     min_lr = 2e-4
     use_cuda_graph = (not args.no_cuda_graph) and (device.type == "cuda")
 
-    base = PRESETS[args.preset] if args.preset is not None else PRESETS["5m"]
-    d_local = args.d_local if args.d_local is not None else base["d_local"]
-    d_global = args.d_global if args.d_global is not None else base["d_global"]
-    n_heads = args.n_heads if args.n_heads is not None else base["n_heads"]
-    d_expert = args.d_expert if args.d_expert is not None else base["d_expert"]
-    num_experts = args.num_experts if args.num_experts is not None else base["num_experts"]
-
     is_v2 = args.model == "v2"
     if is_v2:
         cfg = TAISLMv2Config(
@@ -114,11 +97,11 @@ def main():
             seq_len=seq_len,
             target_ratios=args.target_ratios,
             ratio_loss_weight=args.ratio_loss_weight,
-            d_local=d_local,
-            d_global=d_global,
-            n_heads=n_heads,
-            d_expert=d_expert,
-            num_experts=num_experts,
+            d_local=args.d_local,
+            d_global=args.d_global,
+            n_heads=args.n_heads,
+            d_expert=args.d_expert,
+            num_experts=args.num_experts,
             top_k=args.top_k,
             num_loops=args.num_loops,
             mtp_depth=args.mtp_depth,
@@ -133,11 +116,11 @@ def main():
             vocab_size=256,
             seq_len=seq_len,
             patch_size=patch_size,
-            d_local=d_local,
-            d_global=d_global,
-            n_heads=n_heads,
-            d_expert=d_expert,
-            num_experts=num_experts,
+            d_local=args.d_local,
+            d_global=args.d_global,
+            n_heads=args.n_heads,
+            d_expert=args.d_expert,
+            num_experts=args.num_experts,
             top_k=args.top_k,
             num_loops=args.num_loops,
             mtp_depth=3,

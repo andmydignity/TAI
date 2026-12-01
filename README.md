@@ -74,18 +74,18 @@ opt_state = init_muon_hybrid_state(params)
 out = generate_jax("v2", params, state, cfg, prompt_jnp, jax.random.PRNGKey(0), max_new_bytes=200)
 ```
 
-### Özel Akış / Veri Kaynağından Doğrudan Eğitim (Decoupled `ByteSource`)
+### Özel Akış / HuggingFace Streaming'den Doğrudan Eğitim (Decoupled `ByteSource`)
 
 ```python
-from tai_slm import StreamByteSource, TrainConfig, train
+from tai_slm import HuggingFaceByteSource, StreamByteSource, TrainConfig, train
 
-# HuggingFace datasets streaming, JSONL, veritabanı veya herhangi bir Python generator'ı:
-def doc_stream():
-    for row in my_dataset_stream:
-        yield row["text"]
+# 1) HuggingFace datasets streaming (her doküman sonuna otomatik EOS damgalama):
+tr = HuggingFaceByteSource("roneneldan/TinyStories", split="train", text_field="text", eos_bytes=b"\x00", shuffle_buffer=2000)
+va = HuggingFaceByteSource("roneneldan/TinyStories", split="validation", text_field="text", eos_bytes=b"\x00")
+train(TrainConfig(backend="auto", model="v2", seq_len=4096, batch_size=4, steps=1000), train_source=tr, val_source=va)
 
-src = StreamByteSource(doc_stream, eos_byte=0)
-train(TrainConfig(backend="auto", model="v2", seq_len=4096, batch_size=4, steps=1000), train_source=src, val_source=src)
+# 2) Veya herhangi bir Python generator / JSONL / veritabanı akışı:
+src = StreamByteSource(lambda: (row["text"] for row in my_stream), eos_bytes=b"\n\n\x00\n\n")
 ```
 
 ---

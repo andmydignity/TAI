@@ -6,21 +6,37 @@ Kullanım:
 
 import os
 import sys
+import codecs
 import argparse
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+from tai_slm.data import HuggingFaceByteSource
 from tai_slm.trainer import TrainConfig, train
 
 
-def parse_args() -> TrainConfig:
+def _parse_eos_arg(val: str):
+    if val is None or val == "" or val.lower() == "none":
+        return None
+    return codecs.decode(val, "unicode_escape").encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace").encode("utf-8") if "\\x" not in val else codecs.decode(val, "unicode_escape").encode("latin1")
+
+
+def parse_args():
     p = argparse.ArgumentParser(description="TAI-SLM v1.1 / v2 Birleşik Pretraining (PyTorch/Triton & JAX/XLA)")
     p.add_argument("--backend", choices=["auto", "torch", "jax"], default="auto")
     p.add_argument("--model", choices=["v1", "v2"], default="v2")
     p.add_argument("--data", type=str, default=os.path.join(REPO_ROOT, "data", "tinystories_full_eos.bin"))
     p.add_argument("--ckpt", type=str, default=None)
+    # HuggingFace Streaming Veri Kaynağı (opsiyonel; verilirse --data yerine kullanılır)
+    p.add_argument("--hf-dataset", type=str, default=None, help="Ör. roneneldan/TinyStories veya HuggingFaceFW/fineweb-edu")
+    p.add_argument("--hf-config", type=str, default=None, help="HF alt-küme / config adı (opsiyonel)")
+    p.add_argument("--hf-train-split", type=str, default="train")
+    p.add_argument("--hf-val-split", type=str, default=None, help="Boş bırakılırsa train akışı val için de kullanılır")
+    p.add_argument("--hf-field", type=str, default="text", help="Metin sütunu adı")
+    p.add_argument("--hf-shuffle-buffer", type=int, default=0, help="HF streaming karıştırma tamponu (0=kapalı)")
+    p.add_argument("--eos-bytes", type=str, default="\\x00", help="Her doküman sonuna damgalanan EOS (ör. '\\x00', '\\n\\n\\x00\\n\\n', '<|endoftext|>', 'none')")
     # Eğitim
     p.add_argument("--steps", type=int, default=1500)
     p.add_argument("--batch-size", type=int, default=24)
@@ -49,7 +65,7 @@ def parse_args() -> TrainConfig:
     p.add_argument("--top-k", type=int, default=2)
     p.add_argument("--num-loops", type=int, default=2)
     a = p.parse_args()
-    return TrainConfig(
+    cfg = TrainConfig(
         backend=a.backend,
         model=a.model,
         data=a.data,
@@ -80,7 +96,31 @@ def parse_args() -> TrainConfig:
         top_k=a.top_k,
         num_loops=a.num_loops,
     )
+    train_src, val_src = None, None
+    if a.hf_dataset:
+        eos = _parse_eos_arg(a.eos_bytes)
+        train_src = HuggingFaceByteSource(
+            path=a.hf_dataset,
+            name=a.hf_config,
+            split=a.hf_train_split,
+            text_field=a.hf_field,
+            eos_bytes=eos,
+            shuffle_buffer=a.hf_shuffle_buffer,
+            seed=a.seed,
+        )
+        if a.hf_val_split:
+            val_src = HuggingFaceByteSource(
+                path=a.hf_dataset,
+                name=a.hf_config,
+                split=a.hf_val_split,
+                text_field=a.hf_field,
+                eos_bytes=eos,
+                shuffle_buffer=0,
+                seed=a.seed + 1,
+            )
+    return cfg, train_src, val_src
 
 
 if __name__ == "__main__":
-    train(parse_args())
+    cfg, tr_src, va_src = parse_args()
+    train(cfg, train_source=tr_src, val_source=va_src)

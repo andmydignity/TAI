@@ -61,26 +61,51 @@ class MemmapByteSource(ByteSource):
         return buf
 
 
+def _normalize_eos(
+    eos_bytes: Optional[Union[int, bytes, bytearray, str]] = None,
+    eos_byte: Optional[int] = None,
+    encoding: str = "utf-8",
+) -> bytes:
+    """EOS damgasını ham bytes biçimine normalize eder (int, bytes, str veya None)."""
+    val = eos_bytes if eos_bytes is not None else eos_byte
+    if val is None:
+        return b""
+    if isinstance(val, int):
+        return bytes([val & 0xFF])
+    if isinstance(val, str):
+        return val.encode(encoding, errors="replace")
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return bytes(val)
+    raise TypeError(f"Desteklenmeyen EOS türü: {type(val).__name__}")
+
+
 class StreamByteSource(ByteSource):
     """
     Herhangi bir `bytes` veya `str` akışını (ör. HuggingFace streaming, JSONL, veritabanı,
-    özel generator) `eos_byte` ile paketleyip kesintisiz `(B, L+1)` uint8 batch'lere dönüştürür.
+    özel generator) her dokümanın sonuna `eos_bytes` damgalayarak kesintisiz `(B, L+1)`
+    uint8 batch'lere dönüştürür.
 
     `stream_or_factory`:
       - Çağrılabilir (`() -> Iterable[bytes | str]`) ise akış bittiğinde otomatik başa sarar.
       - Tek kullanımlık iterable/iterator ise tükendiğinde StopIteration yükseltir.
+    `eos_bytes`:
+      - Her doküman sonuna eklenecek damga (`b"\\x00"`, `b"\\n\\n\\x00\\n\\n"`, `"<|endoftext|>"`,
+        `0` veya `None`). Geriye uyumluluk için `eos_byte` da desteklenir.
     """
 
     def __init__(
         self,
         stream_or_factory: Union[Callable[[], Iterable[Union[bytes, bytearray, str]]], Iterable[Union[bytes, bytearray, str]]],
         eos_byte: Optional[int] = 0,
+        eos_bytes: Optional[Union[int, bytes, bytearray, str]] = None,
         encoding: str = "utf-8",
+        strip_docs: bool = False,
     ):
         self._factory = stream_or_factory if callable(stream_or_factory) else None
         self._iter: Optional[Iterator] = None if self._factory is not None else iter(stream_or_factory)
-        self._eos = bytes([eos_byte]) if eos_byte is not None else b""
+        self._eos = _normalize_eos(eos_bytes=eos_bytes, eos_byte=eos_byte, encoding=encoding)
         self._encoding = encoding
+        self._strip_docs = bool(strip_docs)
         self._buf = bytearray()
         self._lock = threading.Lock()
 
@@ -96,11 +121,16 @@ class StreamByteSource(ByteSource):
                 self._iter = iter(self._factory())
                 item = next(self._iter)
             if isinstance(item, str):
+                if self._strip_docs:
+                    item = item.strip()
                 b = item.encode(self._encoding, errors="replace")
             elif isinstance(item, (bytes, bytearray, memoryview)):
-                b = bytes(item)
+                b = bytes(item).strip() if self._strip_docs else bytes(item)
             else:
-                b = str(item).encode(self._encoding, errors="replace")
+                s = str(item)
+                if self._strip_docs:
+                    s = s.strip()
+                b = s.encode(self._encoding, errors="replace")
             if b:
                 return b
 
@@ -124,28 +154,106 @@ class StreamByteSource(ByteSource):
 
 
 class TextFileByteSource(StreamByteSource):
-    """Bir veya birden fazla düz metin / ham byte dosyasını RAM'e yüklemeden akışkan okur."""
+    """
+    Bir veya birden fazla düz metin / ham byte dosyasını RAM'e yüklemeden akışkan okur.
+    `eos_bytes` her 1 MB okuma parçasında değil, yalnızca dosya sonuna damgalanır.
+    """
 
     def __init__(
         self,
         paths: Union[str, Sequence[str]],
         eos_byte: Optional[int] = 0,
+        eos_bytes: Optional[Union[int, bytes, bytearray, str]] = None,
         chunk_bytes: int = 1 << 20,
     ):
         file_list = [paths] if isinstance(paths, str) else list(paths)
         if not file_list:
             raise ValueError("TextFileByteSource en az bir dosya yolu gerektirir.")
+        file_eos = _normalize_eos(eos_bytes=eos_bytes, eos_byte=eos_byte)
 
         def _reader():
             for p in file_list:
                 with open(p, "rb") as f:
+                    wrote_any = False
                     while True:
                         blk = f.read(chunk_bytes)
                         if not blk:
                             break
+                        wrote_any = True
                         yield blk
+                    if wrote_any and file_eos:
+                        yield file_eos
 
-        super().__init__(_reader, eos_byte=eos_byte)
+        super().__init__(_reader, eos_byte=None, eos_bytes=None)
+
+
+class HuggingFaceByteSource(StreamByteSource):
+    """
+    HuggingFace `datasets` streaming veri kaynağı (lazy import; kurulu değilse sadece çağrıldığında hata verir).
+    Her kaydın sonuna `eos_bytes` damgalar (varsayılan: `b"\\x00"`), akış bittiğinde epoch seed'ini artırıp başa sarar.
+
+    Örnek:
+      src = HuggingFaceByteSource("roneneldan/TinyStories", split="train", text_field="text", eos_bytes=b"\\x00")
+    """
+
+    def __init__(
+        self,
+        path: str,
+        name: Optional[str] = None,
+        split: str = "train",
+        text_field: Union[str, Callable[[dict], Union[str, bytes]]] = "text",
+        eos_byte: Optional[int] = 0,
+        eos_bytes: Optional[Union[int, bytes, bytearray, str]] = None,
+        shuffle_buffer: int = 0,
+        seed: int = 42,
+        streaming: bool = True,
+        strip_docs: bool = False,
+        **load_dataset_kwargs,
+    ):
+        self.path = path
+        self.name = name
+        self.split = split
+        self.text_field = text_field
+        self.shuffle_buffer = int(shuffle_buffer)
+        self.seed = int(seed)
+        self.streaming = bool(streaming)
+        self.load_dataset_kwargs = dict(load_dataset_kwargs)
+        self._epoch = 0
+
+        def _extract(row):
+            if callable(text_field):
+                return text_field(row)
+            return row[text_field]
+
+        def _stream_factory():
+            try:
+                from datasets import load_dataset
+            except ImportError as exc:
+                raise ImportError(
+                    "HuggingFaceByteSource için `datasets` paketi gerekli: pip install datasets"
+                ) from exc
+
+            ds = load_dataset(
+                self.path,
+                name=self.name,
+                split=self.split,
+                streaming=self.streaming,
+                **self.load_dataset_kwargs,
+            )
+            if self.shuffle_buffer > 0:
+                ds = ds.shuffle(seed=self.seed + self._epoch, buffer_size=self.shuffle_buffer)
+            self._epoch += 1
+            for row in ds:
+                val = _extract(row)
+                if val is not None:
+                    yield val
+
+        super().__init__(
+            _stream_factory,
+            eos_byte=eos_byte,
+            eos_bytes=eos_bytes,
+            strip_docs=strip_docs,
+        )
 
 
 def open_memmap_splits(

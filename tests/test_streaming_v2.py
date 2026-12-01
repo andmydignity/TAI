@@ -135,7 +135,12 @@ def test_ckpt_parity_and_benchmarks():
 
     print("=== 3. TEST: Eğitilmiş 4KB Checkpoint BF16 Parite + GPU & CPU Hız Kıyaslaması ===")
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    cfg = TAISLMv2Config(**ckpt["config"])
+    cfg_dict = dict(ckpt["config"])
+    if "use_second_conv" not in cfg_dict and any(".core.conv2." in k for k in ckpt["model"]):
+        cfg_dict["use_second_conv"] = True
+    if "use_cross_pass_gate" not in cfg_dict and any(".core.cross_pass_gate." in k for k in ckpt["model"]):
+        cfg_dict["use_cross_pass_gate"] = True
+    cfg = TAISLMv2Config(**cfg_dict)
 
     # 3a) GPU BF16 Parite (prefill 512 + 256 step vs parallel 768)
     gpu = torch.device("cuda" if torch.cuda.is_available() else "cpu")

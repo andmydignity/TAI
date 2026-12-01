@@ -355,6 +355,7 @@ class HierarchicalLoopedMoE(nn.Module):
         cooldown_lambda: float = 0.4,
         bias_lr: float = 5e-3,
         use_dual_stream: bool = True,
+        detach_input: bool = True,
     ):
         super().__init__()
         self.d_model = d_model
@@ -363,6 +364,7 @@ class HierarchicalLoopedMoE(nn.Module):
         self.cooldown_lambda = cooldown_lambda
         self.bias_lr = bias_lr
         self.use_dual_stream = use_dual_stream
+        self.detach_input = detach_input
         self.fp4_qad = False
 
         # Shared Manager: 3 -> 2 Matris Katlamalı temiz global gradyan omurgası
@@ -471,13 +473,13 @@ class HierarchicalLoopedMoE(nn.Module):
         W1 = triton_fp4_fakequant(self.W1) if self.fp4_qad else self.W1
         W2 = triton_fp4_fakequant(self.W2) if self.fp4_qad else self.W2
 
-        # Triton Sparse MoE (detach_input=True -> dX tamamen atlanır!)
+        # Triton Sparse MoE (detach_input ayarına göre dX atlanır veya geri yayılır)
         routed_flat = triton_sparse_moe(
             x.reshape(B * S, D).contiguous(),
             W1, W2,
             topk_ids.reshape(B * S, self.top_k),
             topk_w.reshape(B * S, self.top_k),
-            detach_input=True,
+            detach_input=self.detach_input,
         )
         routed_out = routed_flat.view(B, S, D)
 
@@ -543,17 +545,24 @@ class GlobalSandwichBlock(nn.Module):
 # =========================================================
 class LoopedCoreBlock(nn.Module):
     def __init__(self, d_model: int, n_heads: int, d_expert: int, num_experts: int,
-                 top_k: int, max_patches: int, swa_window: int = 32):
+                 top_k: int, max_patches: int, swa_window: int = 32,
+                 use_second_conv: bool = True, use_cross_pass_gate: bool = True,
+                 detach_moe_input: bool = True):
         super().__init__()
         # 1) Gated ShortConv #1 (cache'siz)
         self.n_c1_in = RMSNorm(d_model)
         self.conv1 = GatedShortConvLayer(d_model, kernel_size=7)
         self.n_c1_out = RMSNorm(d_model)
 
-        # 2) Gated ShortConv #2 (cache'siz)
-        self.n_c2_in = RMSNorm(d_model)
-        self.conv2 = GatedShortConvLayer(d_model, kernel_size=7)
-        self.n_c2_out = RMSNorm(d_model)
+        # 2) Opsiyonel Gated ShortConv #2 (v1.1 açık, v2 sadeleştirmede kapalı)
+        if use_second_conv:
+            self.n_c2_in = RMSNorm(d_model)
+            self.conv2 = GatedShortConvLayer(d_model, kernel_size=7)
+            self.n_c2_out = RMSNorm(d_model)
+        else:
+            self.n_c2_in = None
+            self.conv2 = None
+            self.n_c2_out = None
 
         # 3) Dar SWA (Global KV-Cache YOK!)
         self.n_swa_in = RMSNorm(d_model)
@@ -565,21 +574,23 @@ class LoopedCoreBlock(nn.Module):
         self.moe = HierarchicalLoopedMoE(
             d_model, d_expert, num_experts=num_experts, top_k=top_k,
             cooldown_lambda=0.4, bias_lr=5e-3, use_dual_stream=True,
+            detach_input=detach_moe_input,
         )
         self.n_moe_out = RMSNorm(d_model)
 
-        # Inkling-2-Mini tarzı Cross-Pass Message Gate (2. turda 1. turdan kapılı mesaj)
-        self.cross_pass_gate = QADLinear(d_model * 2, d_model, bias=False)
+        # Opsiyonel Cross-Pass Message Gate (v1.1 açık, v2 sadeleştirmede kapalı)
+        self.cross_pass_gate = QADLinear(d_model * 2, d_model, bias=False) if use_cross_pass_gate else None
 
     def forward(self, x: torch.Tensor, step_emb: torch.Tensor,
                 prev_state: torch.Tensor = None, prev_probs: torch.Tensor = None,
                 valid_mask: torch.Tensor = None):
-        if prev_state is not None:
+        if prev_state is not None and self.cross_pass_gate is not None:
             g_msg = torch.sigmoid(self.cross_pass_gate(torch.cat([x, prev_state], dim=-1)).float()).to(x.dtype)
             x = x + 0.25 * g_msg * prev_state
 
         x = x + self.n_c1_out(self.conv1(self.n_c1_in(x + step_emb)))
-        x = x + self.n_c2_out(self.conv2(self.n_c2_in(x)))
+        if self.conv2 is not None:
+            x = x + self.n_c2_out(self.conv2(self.n_c2_in(x)))
         x = x + self.n_swa_out(self.swa(self.n_swa_in(x)))
 
         moe_out, cur_probs = self.moe(self.n_moe_in(x), step_emb, prev_probs=prev_probs, valid_mask=valid_mask)
@@ -589,32 +600,37 @@ class LoopedCoreBlock(nn.Module):
     @torch.no_grad()
     def prefill_with_cache(self, x: torch.Tensor, step_emb: torch.Tensor,
                            prev_state: torch.Tensor = None, prev_probs: torch.Tensor = None):
-        if prev_state is not None:
+        if prev_state is not None and self.cross_pass_gate is not None:
             g_msg = torch.sigmoid(self.cross_pass_gate(torch.cat([x, prev_state], dim=-1)).float()).to(x.dtype)
             x = x + 0.25 * g_msg * prev_state
 
         c1, h1 = self.conv1.prefill_with_state(self.n_c1_in(x + step_emb))
         x = x + self.n_c1_out(c1)
-        c2, h2 = self.conv2.prefill_with_state(self.n_c2_in(x))
-        x = x + self.n_c2_out(c2)
+        loop_cache = {"conv1": h1}
+        if self.conv2 is not None:
+            c2, h2 = self.conv2.prefill_with_state(self.n_c2_in(x))
+            x = x + self.n_c2_out(c2)
+            loop_cache["conv2"] = h2
         sa, swa_kv = self.swa.prefill_with_cache(self.n_swa_in(x))
         x = x + self.n_swa_out(sa)
+        loop_cache["swa"] = swa_kv
 
         moe_out, cur_probs = self.moe(self.n_moe_in(x), step_emb, prev_probs=prev_probs, valid_mask=None)
         x = x + self.n_moe_out(moe_out)
-        return x, cur_probs, {"conv1": h1, "conv2": h2, "swa": swa_kv}
+        return x, cur_probs, loop_cache
 
     @torch.no_grad()
     def step_with_cache(self, x: torch.Tensor, step_emb: torch.Tensor, loop_cache: dict,
                         prev_state: torch.Tensor = None, prev_probs: torch.Tensor = None):
-        if prev_state is not None:
+        if prev_state is not None and self.cross_pass_gate is not None:
             g_msg = torch.sigmoid(self.cross_pass_gate(torch.cat([x, prev_state], dim=-1)).float()).to(x.dtype)
             x = x + 0.25 * g_msg * prev_state
 
         c1, loop_cache["conv1"] = self.conv1.step_with_state(self.n_c1_in(x + step_emb), loop_cache["conv1"])
         x = x + self.n_c1_out(c1)
-        c2, loop_cache["conv2"] = self.conv2.step_with_state(self.n_c2_in(x), loop_cache["conv2"])
-        x = x + self.n_c2_out(c2)
+        if self.conv2 is not None:
+            c2, loop_cache["conv2"] = self.conv2.step_with_state(self.n_c2_in(x), loop_cache["conv2"])
+            x = x + self.n_c2_out(c2)
         sa = self.swa.step_with_cache(self.n_swa_in(x), loop_cache["swa"])
         x = x + self.n_swa_out(sa)
 

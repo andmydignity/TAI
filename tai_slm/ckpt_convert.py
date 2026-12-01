@@ -255,8 +255,13 @@ def main():
         ckpt = torch.load(args.inp, map_location="cpu", weights_only=False)
         arch = ckpt.get("arch", "v1")
         cfg = dict(ckpt["config"])
-        if arch == "v2" and "chunk_mtp_weight" not in cfg and not any(k.startswith("chunk_mtp_") for k in ckpt["model"]):
-            cfg["chunk_mtp_weight"] = 0.0
+        if arch == "v2":
+            if "chunk_mtp_weight" not in cfg and not any(k.startswith("chunk_mtp_") for k in ckpt["model"]):
+                cfg["chunk_mtp_weight"] = 0.0
+            if "use_second_conv" not in cfg and any(".core.conv2." in k for k in ckpt["model"]):
+                cfg["use_second_conv"] = True
+            if "use_cross_pass_gate" not in cfg and any(".core.cross_pass_gate." in k for k in ckpt["model"]):
+                cfg["use_cross_pass_gate"] = True
         params, state = torch_to_jax_params(arch, ckpt["model"], cfg)
         save_jax_checkpoint(
             args.out, arch=arch, cfg=cfg, params=params, state=state,

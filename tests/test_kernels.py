@@ -174,7 +174,28 @@ def test_sparse_moe():
                                              detach_input=True).backward(dOut))
     with torch.no_grad():
         ms_inf = bench(lambda: triton_sparse_moe(X, W1, W2, tids, tw, detach_input=True))
-    print(f"  Detach OK (X.grad=None) | Infer(FUSE=3) err={inf_err:.1e} ({ms_inf:.2f}ms) | Full Bwd: {ms_full:.2f}ms | Detach Bwd: {ms_det:.2f}ms\n")
+
+    # detach_input=False dX sayısal doğrulama (FP32 TF32 toleransı < 1e-2)
+    xr = X[:64, :64].detach().float().requires_grad_(True)
+    w1r = (W1[:, :64, :128].detach().float() * 1.0).requires_grad_(True)
+    w2r = (W2[:, :128, :64].detach().float() * 1.0).requires_grad_(True)
+    twr = tw[:64].detach().float().requires_grad_(True)
+    tidr = tids[:64]
+    dr = dOut[:64, :64].detach().float()
+    slots = torch.zeros(64, K, 64, device=device, dtype=torch.float32)
+    for kk in range(K):
+        for ee in range(E):
+            mm = tidr[:, kk] == ee
+            if mm.any():
+                slots[mm, kk] = F.silu(xr[mm] @ w1r[ee]) @ w2r[ee]
+    (slots * twr.unsqueeze(-1)).sum(dim=1).backward(dr)
+
+    xt, w1t, w2t, twt = [t.detach().clone().requires_grad_(True) for t in (xr, w1r, w2r, twr)]
+    triton_sparse_moe(xt, w1t, w2t, tidr, twt, detach_input=False).backward(dr)
+    dx_err = (xr.grad - xt.grad).abs().max().item()
+    assert dx_err < 1e-2, f"detach_input=False dX hatası >= 1e-2: {dx_err}"
+
+    print(f"  Detach OK (X.grad=None) | Full dX err={dx_err:.2e} | Infer(FUSE=3) err={inf_err:.1e} ({ms_inf:.2f}ms) | Full Bwd: {ms_full:.2f}ms | Detach Bwd: {ms_det:.2f}ms\n")
 
 
 # =========================================================

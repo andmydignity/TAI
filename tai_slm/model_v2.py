@@ -42,6 +42,9 @@ class TAISLMv2Config:
     chunk_mtp_weight: float = 0.20
     chunk_mtp_horizons: int = 2
     chunk_mtp_bytes: int = 4
+    use_second_conv: bool = False
+    use_cross_pass_gate: bool = False
+    detach_moe_input: bool = False
 
     def __post_init__(self):
         if isinstance(self.target_ratios, str):
@@ -117,7 +120,7 @@ class ChunkRouter(nn.Module):
 
 
 class GlobalBackbone(nn.Module):
-    """v1.1 Global Omurga: Prelude (1. KV) -> 2-Tur Looped MoE Core (0 Global KV) -> Postlude (2. KV)."""
+    """v2 Global Omurga: Prelude (1. KV) -> 2-Tur Looped MoE Core (1xShortConv + Dar SWA, 0 Global KV) -> Postlude (2. KV)."""
     def __init__(
         self,
         d_global: int,
@@ -127,6 +130,9 @@ class GlobalBackbone(nn.Module):
         top_k: int,
         num_loops: int,
         max_chunks: int,
+        use_second_conv: bool = False,
+        use_cross_pass_gate: bool = False,
+        detach_moe_input: bool = False,
     ):
         super().__init__()
         self.d_global = d_global
@@ -141,6 +147,9 @@ class GlobalBackbone(nn.Module):
             top_k=top_k,
             max_patches=max_chunks,
             swa_window=min(32, max_chunks),
+            use_second_conv=use_second_conv,
+            use_cross_pass_gate=use_cross_pass_gate,
+            detach_moe_input=detach_moe_input,
         )
         self.postlude = GlobalSandwichBlock(d_global, n_heads, d_ff=d_expert, max_seq=max_chunks)
         self.global_out_norm = RMSNorm(d_global)
@@ -452,6 +461,9 @@ class TAISLMv2(nn.Module):
         chunk_mtp_weight: float = None,
         chunk_mtp_horizons: int = None,
         chunk_mtp_bytes: int = None,
+        use_second_conv: bool = None,
+        use_cross_pass_gate: bool = None,
+        detach_moe_input: bool = None,
     ):
         super().__init__()
         if isinstance(config, TAISLMv2Config):
@@ -479,6 +491,9 @@ class TAISLMv2(nn.Module):
             chunk_mtp_weight=chunk_mtp_weight,
             chunk_mtp_horizons=chunk_mtp_horizons,
             chunk_mtp_bytes=chunk_mtp_bytes,
+            use_second_conv=use_second_conv,
+            use_cross_pass_gate=use_cross_pass_gate,
+            detach_moe_input=detach_moe_input,
         )
         for k, v in overrides.items():
             if v is not None:
@@ -517,6 +532,9 @@ class TAISLMv2(nn.Module):
             top_k=cfg.top_k,
             num_loops=cfg.num_loops,
             max_chunks=cur_len,
+            use_second_conv=cfg.use_second_conv,
+            use_cross_pass_gate=cfg.use_cross_pass_gate,
+            detach_moe_input=cfg.detach_moe_input,
         )
 
         # İçten dışa rekürsif HNetStage sarımı

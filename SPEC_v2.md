@@ -33,8 +33,8 @@
 │ 3. GLOBAL BACKBONE (v1.1 DNA'sı — Sadece 2 Global KV-Cache) │
 │    - Prelude  : Head-Wise Gated Global Attn + Partial RoPE  │
 │                 + FoldableFFN (3→2)                         │
-│    - Core(T=2): 2×ShortConv(k=7) + Dar SWA + Cross-Pass Gate│
-│                 + 8E Top-2 Detach MoE (Aux-Loss-Free Bias   │
+│    - Core(T=2): 1×ShortConv(k=7) + Dar SWA                    │
+│                 + 8E Top-2 Tam-dX MoE (Aux-Loss-Free Bias   │
 │                 + Cross-Loop Cooldown λ=0.4, pad maskeli)   │
 │    - Postlude : Head-Wise Gated Global Attn + Partial RoPE  │
 │                 + FoldableFFN (3→2)                         │
@@ -122,7 +122,7 @@ $$\frac{\partial \mathcal{L}_{\text{ratio}}}{\partial G} = \frac{N^*}{N^* - 1}\b
 * Yerel dikkat penceresi (`Local SWA`) ve yerel KV-cache bulundurmaz; inference bellek maliyeti $O(1)$ sabit konvolüsyon geçmişidir (`6` byte halka tamponu) ve yerel n-gram geçişleri H-Net kosinüs router'ına daha keskin morfolojik/kod sınırları üretir.
 
 ### 2.6. Korunan v1.1 Çekirdeği, Gecikmeli `3 → 2` Katlama ve Byte-MTP
-* **Global Backbone:** v1.1 ile birebir aynı — `Prelude` (`1. Global KV`) → `2-Tur Looped Core` (`2× ShortConv (k=7) + Dar SWA (pencere=32, 0 Global KV) + Cross-Pass Message Gate + 8E Top-2 Detach MoE [Aux-Loss-Free Bias + Cooldown λ=0.4]`) → `Postlude` (`2. Global KV`).
+* **Global Backbone:** v1.1 tabanlı sadeleştirilmiş omurga — `Prelude` (`1. Global KV`) → `2-Tur Looped Core` (`1× ShortConv (k=7) + Dar SWA (pencere=32, 0 Global KV) + 8E Top-2 Tam-dX MoE [Aux-Loss-Free Bias + Cooldown λ=0.4]`; `conv2`, `cross_pass_gate` ve `detach_input=True` v2'de kaldırılmıştır) → `Postlude` (`2. Global KV`).
 * **Gecikmeli `3 → 2` Fiziksel Katlama Çizelgesi:** H-Net router'ı ilk adımdan itibaren sınırları oturturken FFN katlaması hareketli hedefe dönüşmesin diye anneal çizelgesi geciktirilir:
   * `%0 – %40` adım: $\alpha = 1.0$ (sınır keşif dönemi)
   * `%40 – %85` adım: kosinüs iniş ($\alpha: 1.0 \to 0.0$)

@@ -3,7 +3,7 @@
 Tokenizer'sız (ham UTF-8 byte akışı, `vocab=256`), az parametreyle yüksek veri/bellek verimliliği, olay-güdümlü akışkan çıkarım ve 4-bit (NVFP4 E2M1) dağıtım için tasarlanmış bağımsız proto-library paketi.
 
 - **v1.1 ([SPEC.md](SPEC.md)):** Sabit 16-Byte BLT + 2-Tur Looped Sparse MoE (`8E Top-2`, Aux-Loss-Free Dynamic Bias, Cross-Loop Cooldown) + Eğitim İçi `3→2` Matris Katlama + Byte-MTP.
-- **v2 ([SPEC_v2.md](SPEC_v2.md)):** Rekürsif **H-Net Dynamic Chunking** (`1-Stage` & `2-Stage`) + Autotuned `triton_causal_ema_scan` + **Byte-Grounded Chunk-Level MTP (`CMTP w=0.20`)** + **`Event-Driven Streaming Cache` (`use_cache=True` varsayılan)** + **Saf JAX/TPU v6e Portu** ve çift yönlü kayıpsız `.pt ↔ .npz` checkpoint çevirici.
+- **v2 ([SPEC_v2.md](SPEC_v2.md)):** Rekürsif **H-Net Dynamic Chunking** (`1-Stage` & `2-Stage`) + Autotuned `triton_causal_ema_scan` + **Sadeleştirilmiş Global Core (`1×ShortConv + Dar SWA + Tam-dX MoE`)** + **Byte-Grounded Chunk-Level MTP (`CMTP w=0.20`)** + **`Event-Driven Streaming Cache` (`use_cache=True` varsayılan)** + **Saf JAX/TPU v6e Portu** ve çift yönlü kayıpsız `.pt ↔ .npz` checkpoint çevirici.
 
 ---
 
@@ -105,7 +105,8 @@ python3 -m tai_slm.ckpt_convert --in model.npz --out model.pt
 | Konfigürasyon | Inference Param | `40` Sabit Val `Loss` / `BPB` / `PPL` | Notlar |
 | --- | :---: | :---: | --- |
 | **TAI-SLM v2 Baseline** *(H-Net, `4096B`)* | `5.56M` | `0.6775` / `0.98` / `1.97` | Ort. chunk `4.76B`, `LoopDiff=0.194` |
-| **TAI-SLM v2 + CMTP** *(Varsayılan `w=0.20`)* | `5.56M` | **`0.6665`** / **`0.96`** / **`1.95`** | `40/40` batch galibiyet (`t=-17.93`), `LoopDiff=0.303`, `73.3k B/s`, `1598 MB` VRAM |
+| **TAI-SLM v2 + CMTP** *(`w=0.20`)* | `5.56M` | `0.6665` / `0.96` / `1.95` | `40/40` vs Base (`t=-17.93`), `LoopDiff=0.303`, `73.3k B/s`, `1598 MB` VRAM |
+| **TAI-SLM v2 (Sadeleştirilmiş — Varsayılan)** *(`1×ShortConv + Tam-dX MoE`)* | **`5.23M`** | **`0.6629`** / **`0.96`** / **`1.94`** | `33/40` vs CMTP (`t=-5.70`), `-0.33M` param, **`79.9k B/s`**, **`1505 MB` VRAM** |
 | **4-Bit NVFP4 QAD** *(BF16 v2+CMTP → FP4, `250` adım, `80.8s`)* | `5.56M` *(~`2.65 MB` FP4)* | `0.6738` / `0.97` / `1.96` *(eval 30b)* | Düz FP4 PTQ (`0.6975`) kaybının **`%79.6`'sını** kurtardı (`+0.0061` vs `0.6677` öğretmen) |
 
 ### 2. Event-Driven Streaming Cache Hızı (`use_cache=False` vs `use_cache=True`)

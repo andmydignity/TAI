@@ -200,7 +200,8 @@ def main():
             if cfg.chunk_mtp_weight > 0.0
             else ""
         )
-        print(f"Model        : TAI-SLM v2 JAX (H-Net ratios={cfg.target_ratios}, M_cap={caps}, seq={seq_len}, T=2 Loop, 8E Top-2{cmtp_hdr})")
+        conv_tag = "2x" if cfg.use_second_conv else "1x"
+        print(f"Model        : TAI-SLM v2 JAX (H-Net ratios={cfg.target_ratios}, M_cap={caps}, seq={seq_len}, T=2 Loop, {conv_tag}ShortConv+SWA, 8E Top-2{cmtp_hdr})")
     else:
         print(f"Model        : TAI-SLM v1.1 JAX ({cfg.patch_size}B BLT, seq={seq_len}, T=2 Loop, 8E Top-2)")
     print(f"Eğitim Param : {params_before/1e6:.2f}M (Muon: {n_muon/1e6:.2f}M @ 4B/p | AdamW: {n_adam/1e6:.2f}M @ 8B/p) | BF16: {mb_before:.2f} MB")

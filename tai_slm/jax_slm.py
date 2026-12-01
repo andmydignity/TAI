@@ -60,6 +60,9 @@ class JaxV2Config:
     chunk_mtp_weight: float = 0.20
     chunk_mtp_horizons: int = 2
     chunk_mtp_bytes: int = 4
+    use_second_conv: bool = False
+    use_cross_pass_gate: bool = False
+    detach_moe_input: bool = False
 
     def __post_init__(self):
         if isinstance(self.target_ratios, str):
@@ -293,6 +296,7 @@ def jax_hierarchical_moe(
     prev_probs: jnp.ndarray = None,
     valid_mask: jnp.ndarray = None,
     cooldown_lambda: float = 0.4,
+    detach_input: bool = True,
 ):
     B, S, D = x.shape
     shared_out = jax_foldable_ffn(x, p["shared_manager"], alpha)
@@ -332,7 +336,7 @@ def jax_hierarchical_moe(
         p["W2"],
         topk_ids.reshape(B * S, top_k),
         topk_w.reshape(B * S, top_k),
-        detach_input=True,
+        detach_input=detach_input,
     )
     routed_out = routed_flat.reshape(B, S, D)
     out = shared_out + p["expert_gate"].astype(x.dtype) * routed_out
@@ -352,14 +356,16 @@ def jax_looped_core_block(
     prev_state: jnp.ndarray = None,
     prev_probs: jnp.ndarray = None,
     valid_mask: jnp.ndarray = None,
+    detach_moe_input: bool = True,
 ):
-    if prev_state is not None:
+    if prev_state is not None and "cross_pass_gate" in p:
         gate_in = jnp.concatenate([x, prev_state], axis=-1)
         g_msg = jax.nn.sigmoid(_linear(gate_in, p["cross_pass_gate"]["weight"]).astype(jnp.float32)).astype(x.dtype)
         x = x + jnp.asarray(0.25, dtype=x.dtype) * g_msg * prev_state
 
     x = x + rms_norm(jax_gated_shortconv_layer(rms_norm(x + step_emb, p["n_c1_in"]["weight"]), p["conv1"]), p["n_c1_out"]["weight"])
-    x = x + rms_norm(jax_gated_shortconv_layer(rms_norm(x, p["n_c2_in"]["weight"]), p["conv2"]), p["n_c2_out"]["weight"])
+    if "conv2" in p:
+        x = x + rms_norm(jax_gated_shortconv_layer(rms_norm(x, p["n_c2_in"]["weight"]), p["conv2"]), p["n_c2_out"]["weight"])
     x = x + rms_norm(
         jax_head_wise_gated_attention(rms_norm(x, p["n_swa_in"]["weight"]), p["swa"], n_heads, window_size=swa_window),
         p["n_swa_out"]["weight"],
@@ -374,6 +380,7 @@ def jax_looped_core_block(
         top_k=top_k,
         prev_probs=prev_probs,
         valid_mask=valid_mask,
+        detach_input=detach_moe_input,
     )
     x = x + rms_norm(moe_out, p["n_moe_out"]["weight"])
     return x, cur_probs, pass_load
@@ -448,17 +455,23 @@ def _init_sandwich(key, d_global: int, n_heads: int, d_ff: int, dtype) -> dict:
     }
 
 
-def _init_core(key, d_global: int, n_heads: int, d_expert: int, num_experts: int, dtype) -> dict:
+def _init_core(
+    key,
+    d_global: int,
+    n_heads: int,
+    d_expert: int,
+    num_experts: int,
+    dtype,
+    use_second_conv: bool = True,
+    use_cross_pass_gate: bool = True,
+) -> dict:
     k = jax.random.split(key, 8)
     w1 = (jax.random.normal(k[3], (num_experts, d_global, d_expert), dtype=jnp.float32) / math.sqrt(d_global)).astype(dtype)
     w2 = (jax.random.normal(k[4], (num_experts, d_expert, d_global), dtype=jnp.float32) / math.sqrt(d_expert)).astype(dtype)
-    return {
+    core = {
         "n_c1_in": {"weight": jnp.ones((d_global,), dtype=dtype)},
         "conv1": _init_shortconv(k[0], d_global, 7, dtype),
         "n_c1_out": {"weight": jnp.ones((d_global,), dtype=dtype)},
-        "n_c2_in": {"weight": jnp.ones((d_global,), dtype=dtype)},
-        "conv2": _init_shortconv(k[1], d_global, 7, dtype),
-        "n_c2_out": {"weight": jnp.ones((d_global,), dtype=dtype)},
         "n_swa_in": {"weight": jnp.ones((d_global,), dtype=dtype)},
         "swa": _init_attn(k[2], d_global, n_heads, dtype),
         "n_swa_out": {"weight": jnp.ones((d_global,), dtype=dtype)},
@@ -472,8 +485,14 @@ def _init_core(key, d_global: int, n_heads: int, d_expert: int, num_experts: int
             "router": _init_linear(k[6], num_experts, d_global * 2, dtype),
         },
         "n_moe_out": {"weight": jnp.ones((d_global,), dtype=dtype)},
-        "cross_pass_gate": _init_linear(k[7], d_global, d_global * 2, dtype),
     }
+    if use_second_conv:
+        core["n_c2_in"] = {"weight": jnp.ones((d_global,), dtype=dtype)}
+        core["conv2"] = _init_shortconv(k[1], d_global, 7, dtype)
+        core["n_c2_out"] = {"weight": jnp.ones((d_global,), dtype=dtype)}
+    if use_cross_pass_gate:
+        core["cross_pass_gate"] = _init_linear(k[7], d_global, d_global * 2, dtype)
+    return core
 
 
 def init_v1_params(cfg: JaxV1Config, key: jax.Array, dtype=jnp.bfloat16):
@@ -540,7 +559,10 @@ def init_v2_params(cfg: JaxV2Config, key: jax.Array, dtype=jnp.bfloat16):
             inner = {
                 "prelude": _init_sandwich(bk[0], cfg.d_global, cfg.n_heads, cfg.d_expert, dtype),
                 "step_emb": {"weight": jax.random.normal(bk[1], (cfg.num_loops, cfg.d_global), dtype=jnp.float32).astype(dtype)},
-                "core": _init_core(bk[2], cfg.d_global, cfg.n_heads, cfg.d_expert, cfg.num_experts, dtype),
+                "core": _init_core(
+                    bk[2], cfg.d_global, cfg.n_heads, cfg.d_expert, cfg.num_experts, dtype,
+                    use_second_conv=cfg.use_second_conv, use_cross_pass_gate=cfg.use_cross_pass_gate,
+                ),
                 "postlude": _init_sandwich(bk[3], cfg.d_global, cfg.n_heads, cfg.d_expert, dtype),
                 "global_out_norm": {"weight": jnp.ones((cfg.d_global,), dtype=dtype)},
             }
@@ -628,6 +650,7 @@ def _apply_global_backbone(
     swa_window: int,
     valid_mask: jnp.ndarray = None,
     return_loop_probs: bool = False,
+    detach_moe_input: bool = True,
 ):
     d_global = bp["global_out_norm"]["weight"].shape[0]
     g = jax_global_sandwich_block(z, bp["prelude"], n_heads, alpha)
@@ -643,7 +666,7 @@ def _apply_global_backbone(
             g, s_emb, bp["core"], moe_state,
             alpha=alpha, n_heads=n_heads, num_experts=num_experts, top_k=top_k,
             swa_window=swa_window, prev_state=prev_state, prev_probs=prev_probs,
-            valid_mask=valid_mask,
+            valid_mask=valid_mask, detach_moe_input=detach_moe_input,
         )
         prev_state = g_in
         prev_probs = cur_probs
@@ -787,6 +810,7 @@ def _apply_hnet_stage(
             alpha=alpha, n_heads=cfg.n_heads, num_experts=cfg.num_experts,
             top_k=cfg.top_k, num_loops=cfg.num_loops, swa_window=min(32, m_cap),
             valid_mask=inner_valid_mask, return_loop_probs=return_loop_probs,
+            detach_moe_input=cfg.detach_moe_input,
         )
         inner_ratio_loss = jnp.asarray(0.0, dtype=jnp.float32)
         inner_stats = ()
@@ -1349,24 +1373,30 @@ def _core_prefill_jax(
     swa_window: int,
     prev_state: jnp.ndarray = None,
     prev_probs: jnp.ndarray = None,
+    detach_moe_input: bool = True,
 ):
-    if prev_state is not None:
+    if prev_state is not None and "cross_pass_gate" in p:
         gate_in = jnp.concatenate([x, prev_state], axis=-1)
         g_msg = jax.nn.sigmoid(_linear(gate_in, p["cross_pass_gate"]["weight"]).astype(jnp.float32)).astype(x.dtype)
         x = x + jnp.asarray(0.25, dtype=x.dtype) * g_msg * prev_state
 
     c1, h1 = _shortconv_prefill_jax(rms_norm(x + step_emb, p["n_c1_in"]["weight"]), p["conv1"])
     x = x + rms_norm(c1, p["n_c1_out"]["weight"])
-    c2, h2 = _shortconv_prefill_jax(rms_norm(x, p["n_c2_in"]["weight"]), p["conv2"])
-    x = x + rms_norm(c2, p["n_c2_out"]["weight"])
+    loop_cache = {"conv1": h1}
+    if "conv2" in p:
+        c2, h2 = _shortconv_prefill_jax(rms_norm(x, p["n_c2_in"]["weight"]), p["conv2"])
+        x = x + rms_norm(c2, p["n_c2_out"]["weight"])
+        loop_cache["conv2"] = h2
     sa, swa_kv = _attn_prefill_jax(rms_norm(x, p["n_swa_in"]["weight"]), p["swa"], n_heads, window_size=swa_window)
     x = x + rms_norm(sa, p["n_swa_out"]["weight"])
+    loop_cache["swa"] = swa_kv
     moe_out, cur_probs, _ = jax_hierarchical_moe(
         rms_norm(x, p["n_moe_in"]["weight"]), step_emb, p["moe"], s,
         alpha=alpha, num_experts=num_experts, top_k=top_k, prev_probs=prev_probs, valid_mask=None,
+        detach_input=detach_moe_input,
     )
     x = x + rms_norm(moe_out, p["n_moe_out"]["weight"])
-    return x, cur_probs, {"conv1": h1, "conv2": h2, "swa": swa_kv}
+    return x, cur_probs, loop_cache
 
 
 def _core_step_jax(
@@ -1382,23 +1412,27 @@ def _core_step_jax(
     prev_state: jnp.ndarray = None,
     prev_probs: jnp.ndarray = None,
 ):
-    if prev_state is not None:
+    if prev_state is not None and "cross_pass_gate" in p:
         gate_in = jnp.concatenate([x_step, prev_state], axis=-1)
         g_msg = jax.nn.sigmoid(_linear(gate_in, p["cross_pass_gate"]["weight"]).astype(jnp.float32)).astype(x_step.dtype)
         x_step = x_step + jnp.asarray(0.25, dtype=x_step.dtype) * g_msg * prev_state
 
     c1, h1 = _shortconv_step_jax(rms_norm(x_step + step_emb, p["n_c1_in"]["weight"]), p["conv1"], loop_cache["conv1"])
     x = x_step + rms_norm(c1, p["n_c1_out"]["weight"])
-    c2, h2 = _shortconv_step_jax(rms_norm(x, p["n_c2_in"]["weight"]), p["conv2"], loop_cache["conv2"])
-    x = x + rms_norm(c2, p["n_c2_out"]["weight"])
+    new_lc = {"conv1": h1}
+    if "conv2" in p:
+        c2, h2 = _shortconv_step_jax(rms_norm(x, p["n_c2_in"]["weight"]), p["conv2"], loop_cache["conv2"])
+        x = x + rms_norm(c2, p["n_c2_out"]["weight"])
+        new_lc["conv2"] = h2
     sa, swa_kv = _attn_step_jax(rms_norm(x, p["n_swa_in"]["weight"]), p["swa"], n_heads, swa_window, loop_cache["swa"])
     x = x + rms_norm(sa, p["n_swa_out"]["weight"])
+    new_lc["swa"] = swa_kv
     moe_out, cur_probs = _moe_step_single_jax(
         rms_norm(x, p["n_moe_in"]["weight"]), step_emb, p["moe"], s,
         alpha=alpha, top_k=top_k, prev_probs=prev_probs,
     )
     x = x + rms_norm(moe_out, p["n_moe_out"]["weight"])
-    return x, cur_probs, {"conv1": h1, "conv2": h2, "swa": swa_kv}
+    return x, cur_probs, new_lc
 
 
 def _backbone_prefill_jax(
@@ -1412,6 +1446,7 @@ def _backbone_prefill_jax(
     num_loops: int,
     swa_window: int,
     max_cache_len: int,
+    detach_moe_input: bool = True,
 ):
     d_global = bp["global_out_norm"]["weight"].shape[0]
     g, pre_kv = _sandwich_prefill_jax(z, bp["prelude"], n_heads, alpha, max_cache_len=max_cache_len)
@@ -1425,6 +1460,7 @@ def _backbone_prefill_jax(
             g, s_emb, bp["core"], moe_state,
             alpha=alpha, n_heads=n_heads, num_experts=num_experts, top_k=top_k,
             swa_window=swa_window, prev_state=prev_state, prev_probs=prev_probs,
+            detach_moe_input=detach_moe_input,
         )
         loop_caches.append(l_cache)
         prev_state = g_in
@@ -1522,6 +1558,7 @@ def _hnet_stage_prefill_jax(
             z_sel, sp["inner"], moe_state, alpha=alpha,
             n_heads=cfg.n_heads, num_experts=cfg.num_experts, top_k=cfg.top_k,
             num_loops=cfg.num_loops, swa_window=min(32, m_cap), max_cache_len=inner_cap,
+            detach_moe_input=cfg.detach_moe_input,
         )
 
     o_smooth_all = jax_causal_ema_scan(o_inner, p_sel)

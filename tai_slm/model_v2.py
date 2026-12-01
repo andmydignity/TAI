@@ -3,7 +3,11 @@ from dataclasses import dataclass, asdict
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from .kernels import triton_causal_ema_scan
+from .kernels import (
+    triton_causal_ema_scan,
+    triton_cosine_boundary_prob,
+    chunked_linear_cross_entropy,
+)
 from .model import (
     RMSNorm,
     QADLinear,
@@ -91,6 +95,12 @@ class LocalConvBlock(nn.Module):
         x = x + self.ffn(self.n2(x))
         return x, hist
 
+    @torch.no_grad()
+    def step_with_state_inplace(self, x: torch.Tensor, hist: torch.Tensor) -> torch.Tensor:
+        c = self.conv.step_with_state_inplace(self.n1(x), hist)
+        x = x + c
+        return x + self.ffn(self.n2(x))
+
 
 class ChunkRouter(nn.Module):
     """
@@ -107,16 +117,7 @@ class ChunkRouter(nn.Module):
         nn.init.eye_(self.w_k.weight)
 
     def forward(self, h: torch.Tensor):
-        B, L, _ = h.shape
-        q = F.normalize(self.w_q(h).float(), dim=-1, eps=1e-6)
-        k = F.normalize(self.w_k(h).float(), dim=-1, eps=1e-6)
-        p0 = torch.ones((B, 1), device=h.device, dtype=torch.float32)
-        if L > 1:
-            cos_sim = (q[:, 1:, :] * k[:, :-1, :]).sum(dim=-1)
-            p_tail = 0.5 * (1.0 - cos_sim)
-            p = torch.cat([p0, p_tail], dim=1).clamp(0.0, 1.0)
-        else:
-            p = p0
+        p = triton_cosine_boundary_prob(self.w_q(h), self.w_k(h), eps=1e-6)
         b = p >= 0.5
         return p, b
 
@@ -231,6 +232,23 @@ class GlobalBackbone(nn.Module):
         g = self.global_out_norm(self.postlude.step_with_cache(g, cache["postlude"]))
         return g
 
+    @torch.no_grad()
+    def step_stream_static(self, z_step: torch.Tensor, cache: dict) -> torch.Tensor:
+        """CUDA Graph uyumlu sıfır host-sync sabit-şekilli global adım."""
+        g = self.prelude.step_with_cache_static(z_step, cache["prelude"])
+        prev_state = None
+        prev_probs = None
+        for t in range(self.num_loops):
+            s_emb = self.step_emb.weight[t].view(1, 1, self.d_global)
+            g_in = g
+            g, cur_probs = self.core.step_with_cache_static(
+                g, s_emb, cache["loops"][t], prev_state=prev_state, prev_probs=prev_probs
+            )
+            prev_state = g_in
+            prev_probs = cur_probs
+        g = self.global_out_norm(self.postlude.step_with_cache_static(g, cache["postlude"]))
+        return g
+
 
 class HNetStage(nn.Module):
     """
@@ -304,11 +322,11 @@ class HNetStage(nn.Module):
         m_t = torch.cumsum(valid_b.to(torch.int64), dim=1) - 1
         M_b = valid_b.to(torch.int64).sum(dim=1)
 
+        # bias=False gereği scatter sonrası enc_to_inner ve gather öncesi inner_to_dec matematiksel olarak özdeştir (2.67x az FLOP!)
         dst = torch.where(valid_b, m_t, torch.full_like(m_t, cur_cap))
-        z_proj = self.enc_to_inner(h)
-        z_buf = z_proj.new_zeros((B, cur_cap + 1, self.d_inner))
-        z_buf = z_buf.scatter(1, dst.unsqueeze(-1).expand(-1, -1, self.d_inner), z_proj)
-        z_packed = z_buf[:, :cur_cap, :]
+        h_buf = h.new_zeros((B, cur_cap + 1, self.d_in))
+        h_buf = h_buf.scatter(1, dst.unsqueeze(-1).expand(-1, -1, self.d_in), h)
+        z_packed = self.enc_to_inner(h_buf[:, :cur_cap, :])
 
         p_buf = torch.ones((B, cur_cap + 1), device=h.device, dtype=torch.float32)
         p_buf = p_buf.scatter(1, dst, p)
@@ -321,14 +339,15 @@ class HNetStage(nn.Module):
             z_packed, valid_mask=inner_valid_mask, return_loop_probs=return_loop_probs
         )
 
-        # 5) Causal EMA Smoothing Scan + Zero-Sync Gather + STE Upsampling
+        # 5) Causal EMA Smoothing Scan + gather öncesi projeksiyon + Zero-Sync Gather + STE Upsampling
         o_smooth = triton_causal_ema_scan(o_inner, p_packed)
-        gather_idx = m_t.unsqueeze(-1).expand(-1, -1, self.d_inner)
-        o_up = torch.gather(o_smooth, 1, gather_idx)
+        o_dec_chunks = self.inner_to_dec(o_smooth)
+        gather_idx = m_t.unsqueeze(-1).expand(-1, -1, self.d_in)
+        o_up_dec = torch.gather(o_dec_chunks, 1, gather_idx)
 
         c_t = torch.where(valid_b, p, 1.0 - p)
         ste_c = (c_t + (1.0 - c_t).detach()).to(h.dtype).unsqueeze(-1)
-        dec_in = self.enc_res(h) + ste_c * self.inner_to_dec(o_up)
+        dec_in = self.enc_res(h) + ste_c * o_up_dec
 
         # 6) Lokal nedensel konvolüsyon çözücü
         dec_h = dec_in
@@ -396,12 +415,12 @@ class HNetStage(nn.Module):
 
         o_inner, inner_cache = self.inner.prefill_stream(z_sel, max_cache_len=inner_cap)
         o_smooth_all = triton_causal_ema_scan(o_inner, p_sel)
+        o_dec_all = self.inner_to_dec(o_smooth_all)
         o_smooth = o_smooth_all[:, -1:, :].float()
-        o_up_proj = self.inner_to_dec(o_smooth.to(h.dtype))
+        o_up_proj = o_dec_all[:, -1:, :].contiguous()
 
         m_t = torch.cumsum(b.to(torch.int64), dim=1) - 1
-        o_up = o_smooth_all[:, m_t[0], :]
-        dec_in = self.enc_res(h) + self.inner_to_dec(o_up)
+        dec_in = self.enc_res(h) + o_dec_all[:, m_t[0], :]
 
         dec_h = dec_in
         dec_hists = []
@@ -628,8 +647,12 @@ class TAISLMv2(nn.Module):
     def enable_fp4_qad(self, enabled: bool = True):
         # ChunkRouter (nn.Linear), lm_head ve RMSNorm otomatik olarak BF16/FP32 kalır!
         for m in self.modules():
-            if isinstance(m, (QADLinear, HierarchicalLoopedMoE)):
+            if isinstance(m, QADLinear):
                 m.fp4_qad = enabled
+                m._cached_fp4_w = None
+            elif isinstance(m, HierarchicalLoopedMoE):
+                m.fp4_qad = enabled
+                m._invalidate_caches()
 
     def update_moe_biases(self):
         self.backbone.core.moe.update_load_balance_bias()
@@ -640,6 +663,7 @@ class TAISLMv2(nn.Module):
         targets: torch.Tensor = None,
         use_mtp: bool = True,
         return_loop_probs: bool = False,
+        return_logits: bool = True,
     ):
         h = self.byte_emb(idx)
         need_chunk_mtp = (
@@ -658,12 +682,23 @@ class TAISLMv2(nn.Module):
                 h, valid_mask=None, return_loop_probs=return_loop_probs, return_chunk_info=False
             )
         dec_norm = self.out_norm(dec_h)
-        logits = self.lm_head(dec_norm)
 
+        logits = None
         loss = None
         main_loss = None
         if targets is not None:
-            main_loss = F.cross_entropy(logits.float().reshape(-1, self.vocab_size), targets.reshape(-1))
+            if return_logits:
+                logits = self.lm_head(dec_norm)
+                main_loss = F.cross_entropy(logits.reshape(-1, self.vocab_size), targets.reshape(-1))
+            else:
+                main_loss = chunked_linear_cross_entropy(
+                    dec_norm.reshape(-1, self.d_local),
+                    self.lm_head.weight,
+                    targets.reshape(-1),
+                    chunk_size=2048,
+                    k_per_row=1,
+                    ignore_index=None,
+                )
             loss = main_loss + self.ratio_loss_weight * ratio_loss
 
             if use_mtp and len(self.mtp_projs) > 0:
@@ -671,9 +706,14 @@ class TAISLMv2(nn.Module):
                 for k_idx, proj in enumerate(self.mtp_projs):
                     shift = k_idx + 1
                     mtp_h = mtp_h + proj(mtp_h)
-                    mtp_logits = self.lm_head(mtp_h[:, :-shift, :]).float()
-                    mtp_targets = targets[:, shift:]
-                    mtp_l = F.cross_entropy(mtp_logits.reshape(-1, self.vocab_size), mtp_targets.reshape(-1))
+                    mtp_l = chunked_linear_cross_entropy(
+                        mtp_h[:, :-shift, :].reshape(-1, self.d_local),
+                        self.lm_head.weight,
+                        targets[:, shift:].reshape(-1),
+                        chunk_size=2048,
+                        k_per_row=1,
+                        ignore_index=None,
+                    )
                     loss = loss + (0.25 / len(self.mtp_projs)) * mtp_l
 
             if need_chunk_mtp:
@@ -682,13 +722,14 @@ class TAISLMv2(nn.Module):
                 y_full = torch.cat([idx, targets[:, -1:]], dim=1)  # (B, L + 1) = x_0..x_L
                 pad_ig = torch.full((B, K), -100, device=idx.device, dtype=torch.long)
                 y_ext = torch.cat([y_full, pad_ig], dim=1)         # (B, L + 1 + K)
-                byte_windows = torch.stack([y_ext[:, j : j + L] for j in range(K)], dim=-1)  # (B, L, K)
+                byte_windows = y_ext[:, : L + K - 1].unfold(1, K, 1)  # sıfır kopya view: (B, L, K)
 
                 tgt_buf = torch.full((B, cur_cap + 1, K), -100, device=idx.device, dtype=torch.long)
                 tgt_buf = tgt_buf.scatter(1, dst.unsqueeze(-1).expand(-1, -1, K), byte_windows)
                 chunk_targets = tgt_buf[:, :cur_cap, :]  # (B, cur_cap, K)
 
                 c_h = self.chunk_mtp_norm(o_inner)
+                d_c = self.stage.d_inner
                 cmtp_total = loss.new_zeros((), dtype=torch.float32)
                 active_h = 0
                 for h_idx, proj in enumerate(self.chunk_mtp_projs):
@@ -696,17 +737,14 @@ class TAISLMv2(nn.Module):
                     if cur_cap <= shift:
                         break
                     c_h = c_h + proj(c_h)
-                    c_logits = self.chunk_mtp_head(c_h[:, :-shift, :]).float()
-                    c_tgt = chunk_targets[:, shift:, :]
-                    valid_t = c_tgt != -100
-                    safe_tgt = torch.where(valid_t, c_tgt, torch.zeros_like(c_tgt))
-                    per_tok = F.cross_entropy(
-                        c_logits.reshape(-1, self.vocab_size),
-                        safe_tgt.reshape(-1),
-                        reduction="none",
+                    cmtp_h = chunked_linear_cross_entropy(
+                        c_h[:, :-shift, :].reshape(-1, d_c),
+                        self.chunk_mtp_head.weight,
+                        chunk_targets[:, shift:, :].reshape(-1, K),
+                        chunk_size=512,
+                        k_per_row=K,
+                        ignore_index=-100,
                     )
-                    vm = valid_t.reshape(-1).float()
-                    cmtp_h = (per_tok * vm).sum() / vm.sum().clamp(min=1.0)
                     cmtp_total = cmtp_total + cmtp_h
                     active_h += 1
                 if active_h > 0:
@@ -715,6 +753,8 @@ class TAISLMv2(nn.Module):
                     if self.training:
                         with torch.no_grad():
                             self.last_chunk_mtp_loss.copy_(cmtp_mean.detach())
+        else:
+            logits = self.lm_head(dec_norm)
 
         return logits, loss, main_loss, loop_probs
 
@@ -748,6 +788,30 @@ class TAISLMv2(nn.Module):
         probs = F.softmax(scaled, dim=-1)
         return torch.multinomial(probs, num_samples=1)
 
+    @staticmethod
+    def _snapshot_cache(obj):
+        if isinstance(obj, torch.Tensor):
+            return obj.clone()
+        if isinstance(obj, dict):
+            return {k: TAISLMv2._snapshot_cache(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [TAISLMv2._snapshot_cache(v) for v in obj]
+        return obj
+
+    @staticmethod
+    def _restore_cache(dst, src):
+        if isinstance(dst, torch.Tensor):
+            dst.copy_(src)
+        elif isinstance(dst, dict):
+            for k in dst:
+                if isinstance(dst[k], (torch.Tensor, dict, list)):
+                    TAISLMv2._restore_cache(dst[k], src[k])
+                else:
+                    dst[k] = src[k]
+        elif isinstance(dst, list):
+            for i in range(len(dst)):
+                TAISLMv2._restore_cache(dst[i], src[i])
+
     @torch.no_grad()
     def generate_stream(
         self,
@@ -756,6 +820,7 @@ class TAISLMv2(nn.Module):
         temperature: float = 0.8,
         top_k: int = 25,
         return_stats: bool = False,
+        cuda_graph: bool = True,
     ):
         self.eval()
         if max_new_bytes <= 0:
@@ -769,7 +834,9 @@ class TAISLMv2(nn.Module):
             return idx
 
         cur = idx[:, -self.seq_len:]
-        logits, cache = self.prefill_stream(cur)
+        use_cg = bool(cuda_graph and idx.is_cuda and len(self.stages) == 1 and max_new_bytes >= 16)
+        max_cache_chunks = max(self.stage.m_cap, cur.size(1) + max_new_bytes + 16) if use_cg else None
+        logits, cache = self.prefill_stream(cur, max_cache_chunks=max_cache_chunks)
         pre_tot = cache["total_steps"]
         pre_bnd = cache["boundary_steps"]
 
@@ -777,17 +844,98 @@ class TAISLMv2(nn.Module):
         next_b = self._sample_from_logits(logits[:, -1, :], temperature, top_k)
         gen_tokens.append(next_b)
 
-        for _ in range(max_new_bytes - 1):
-            step_logits = self.decode_step(next_b, cache)
-            next_b = self._sample_from_logits(step_logits[:, -1, :], temperature, top_k)
-            gen_tokens.append(next_b)
+        if use_cg and max_new_bytes > 1:
+            stage = self.stage
+            dev = idx.device
+            dt = logits.dtype
+            static_tok = next_b.clone()
+            static_h = torch.empty((1, 1, self.d_local), device=dev, dtype=dt)
+            static_p_t = torch.empty((1, 1), device=dev, dtype=torch.float32)
+            static_is_bnd = torch.empty((1, 1), device=dev, dtype=torch.bool)
+            static_logits = torch.empty((1, 1, self.vocab_size), device=dev, dtype=dt)
 
-        out = torch.cat([idx] + gen_tokens, dim=1)
-        if return_stats:
+            def _enc_step():
+                h = self.byte_emb(static_tok)
+                enc_hists = cache["enc_hists"]
+                for i, blk in enumerate(stage.enc_blocks):
+                    h = blk.step_with_state_inplace(h, enc_hists[i])
+                q = F.normalize(stage.chunk_router.w_q(h).float(), dim=-1, eps=1e-6)
+                k = F.normalize(stage.chunk_router.w_k(h).float(), dim=-1, eps=1e-6)
+                cos_sim = (q * cache["prev_k"]).sum(dim=-1)
+                p_t = (0.5 * (1.0 - cos_sim)).clamp(0.0, 1.0)
+                cache["prev_k"].copy_(k)
+                static_h.copy_(h)
+                static_p_t.copy_(p_t)
+                static_is_bnd.copy_(p_t >= 0.5)
+
+            def _inner_step():
+                z_step = stage.enc_to_inner(static_h)
+                o_new = self.backbone.step_stream_static(z_step, cache["inner"])
+                w_p = static_p_t.unsqueeze(-1)
+                new_sm = w_p * o_new.float() + (1.0 - w_p) * cache["o_smooth"]
+                cache["o_smooth"].copy_(new_sm)
+                cache["o_up_proj"].copy_(stage.inner_to_dec(new_sm.to(dt)))
+
+            def _dec_step():
+                dec_h = stage.enc_res(static_h) + cache["o_up_proj"]
+                dec_hists = cache["dec_hists"]
+                for i, blk in enumerate(stage.dec_blocks):
+                    dec_h = blk.step_with_state_inplace(dec_h, dec_hists[i])
+                static_logits.copy_(self.lm_head(self.out_norm(dec_h)))
+
+            saved = self._snapshot_cache(cache)
+            cg_stream = torch.cuda.Stream(device=dev)
+            cg_stream.wait_stream(torch.cuda.current_stream(dev))
+            with torch.cuda.stream(cg_stream):
+                for _ in range(2):
+                    _enc_step()
+                    _inner_step()
+                    _dec_step()
+            torch.cuda.current_stream(dev).wait_stream(cg_stream)
+            torch.cuda.synchronize(dev)
+
+            g_enc = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_enc, stream=cg_stream):
+                _enc_step()
+            g_inner = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_inner, stream=cg_stream):
+                _inner_step()
+            g_dec = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_dec, stream=cg_stream):
+                _dec_step()
+            torch.cuda.synchronize(dev)
+
+            self._restore_cache(cache, saved)
+            del saved
+
+            bnd_dec = 0
+            for _ in range(max_new_bytes - 1):
+                static_tok.copy_(next_b)
+                g_enc.replay()
+                if bool(static_is_bnd.item()):
+                    g_inner.replay()
+                    bnd_dec += 1
+                g_dec.replay()
+                next_b = self._sample_from_logits(static_logits[:, -1, :], temperature, top_k)
+                gen_tokens.append(next_b)
+
+            tot = pre_tot + (max_new_bytes - 1)
+            bnd = pre_bnd + bnd_dec
+            dec_tot = max_new_bytes - 1
+            dec_bnd = bnd_dec
+            del g_enc, g_inner, g_dec
+        else:
+            for _ in range(max_new_bytes - 1):
+                step_logits = self.decode_step(next_b, cache)
+                next_b = self._sample_from_logits(step_logits[:, -1, :], temperature, top_k)
+                gen_tokens.append(next_b)
             tot = cache["total_steps"]
             bnd = cache["boundary_steps"]
             dec_tot = tot - pre_tot
             dec_bnd = bnd - pre_bnd
+
+        out = torch.cat([idx] + gen_tokens, dim=1)
+        if return_stats:
             stats = {
                 "total_bytes": tot,
                 "boundary_bytes": bnd,

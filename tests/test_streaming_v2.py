@@ -179,14 +179,29 @@ def test_ckpt_parity_and_benchmarks():
     )
     assert greedy_match > 98.0, f"BF16 argmax eşleşmesi beklenenden düşük: {greedy_match:.2f}%"
 
-    # 3b) GPU Hız Kıyaslaması: 37B+512B ve 2048B+512B (use_cache=False vs use_cache=True)
+    # 3b) GPU Hız Kıyaslaması: 37B+512B ve 2048B+512B (use_cache=False vs Eager Stream vs CUDA Graph Stream + FP4 Cache)
     if gpu.type == "cuda":
+        # Greedy CUDA Graph == Eager Birebir Eşleşme Testi (BF16 ve FP4!)
+        for fp4_flag, tag in [(False, "BF16"), (True, "FP4-Baked")]:
+            m_gpu.enable_fp4_qad(fp4_flag)
+            p_chk = torch.tensor([_make_sample_bytes(512)], dtype=torch.long, device=gpu)
+            _ = m_gpu.generate_stream(p_chk, max_new_bytes=32, temperature=1e-4, top_k=1, cuda_graph=True)
+            # Logit eşitliklerinde (BF16/FP4 tie) multinomial rastgeleliği graph hatası sanılmasın: aynı tohum!
+            torch.manual_seed(1234)
+            out_eag, st_e = m_gpu.generate_stream(p_chk, max_new_bytes=64, temperature=1e-4, top_k=1, return_stats=True, cuda_graph=False)
+            torch.manual_seed(1234)
+            out_cg, st_cg = m_gpu.generate_stream(p_chk, max_new_bytes=64, temperature=1e-4, top_k=1, return_stats=True, cuda_graph=True)
+            assert torch.equal(out_eag, out_cg), f"{tag} CUDA Graph vs Eager greedy eşleşmedi!"
+            assert st_e["decode_boundary_bytes"] == st_cg["decode_boundary_bytes"]
+            print(f"  Streaming CUDA Graph Greedy Parite [{tag}]: 64/64 Byte Birebir Eşit! (bnd={st_cg['decode_boundary_bytes']})")
+
+        m_gpu.enable_fp4_qad(False)
         for p_len, gen_len in [(37, 512), (2048, 512)]:
             prompt = torch.tensor([_make_sample_bytes(p_len)], dtype=torch.long, device=gpu)
             # Warmup
             torch.manual_seed(0)
             _ = m_gpu.generate(prompt, max_new_bytes=8, use_cache=False)
-            _ = m_gpu.generate(prompt, max_new_bytes=8, use_cache=True)
+            _ = m_gpu.generate_stream(prompt, max_new_bytes=32, cuda_graph=True)
             torch.cuda.synchronize()
 
             torch.manual_seed(42)
@@ -197,7 +212,7 @@ def test_ckpt_parity_and_benchmarks():
 
             torch.manual_seed(42)
             t0 = time.perf_counter()
-            out_cache, st = m_gpu.generate_stream(prompt, max_new_bytes=gen_len, return_stats=True)
+            out_cache, st = m_gpu.generate_stream(prompt, max_new_bytes=gen_len, return_stats=True, cuda_graph=True)
             torch.cuda.synchronize()
             dt_cache = time.perf_counter() - t0
 
@@ -207,9 +222,21 @@ def test_ckpt_parity_and_benchmarks():
             print(
                 f"  GPU Hız ({p_len:4d}B + {gen_len}B): "
                 f"Recompute={dt_nocache:6.2f}s ({bps_nc:6.1f} B/s) | "
-                f"StreamCache={dt_cache:5.2f}s ({bps_c:6.1f} B/s) | "
+                f"CUDAGraphStream={dt_cache:5.2f}s ({bps_c:6.1f} B/s) | "
                 f"Hızlanma={dt_nocache/dt_cache:5.1f}x | DecodeSkip={st['decode_skip_rate']*100:.1f}%"
             )
+
+        # 3b-ii) FP4 Baked eval() Streaming Hızı
+        m_gpu.enable_fp4_qad(True)
+        prompt_fp4 = torch.tensor([_make_sample_bytes(2048)], dtype=torch.long, device=gpu)
+        _ = m_gpu.generate_stream(prompt_fp4, max_new_bytes=32, cuda_graph=True)
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        _, st_f4 = m_gpu.generate_stream(prompt_fp4, max_new_bytes=512, return_stats=True, cuda_graph=True)
+        torch.cuda.synchronize()
+        dt_f4 = time.perf_counter() - t0
+        print(f"  GPU FP4-Baked Stream (2048B + 512B): {dt_f4:5.2f}s ({512.0/dt_f4:6.1f} B/s) | DecodeSkip={st_f4['decode_skip_rate']*100:.1f}%")
+        m_gpu.enable_fp4_qad(False)
 
     # 3c) CPU Hız Kıyaslaması (CPU'da yerel FPU hızı için float32 ile adil bellek-bant-genişliği kıyası)
     m_cpu = build_model("v2", cfg)

@@ -166,7 +166,10 @@ def main():
 
     def run_eager_step():
         opt.zero_grad(set_to_none=False)
-        _, loss, main_loss, _ = model(static_xb, static_yb, use_mtp=True)
+        if is_v2:
+            _, loss, main_loss, _ = model(static_xb, static_yb, use_mtp=True, return_logits=False)
+        else:
+            _, loss, main_loss, _ = model(static_xb, static_yb, use_mtp=True)
         static_main_loss.copy_(main_loss)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)

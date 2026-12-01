@@ -149,18 +149,21 @@ def apply_rotary_emb(x: jnp.ndarray, cos: jnp.ndarray, sin: jnp.ndarray, partial
 
 def jax_gated_shortconv(x: jnp.ndarray, gate: jnp.ndarray, w: jnp.ndarray) -> jnp.ndarray:
     """
-    Nedensel depthwise ShortConv (k=7) + SiLU Gate.
+    Nedensel depthwise ShortConv (k=7) + SiLU Gate (tek jax.lax.conv_general_dilated çağrısı).
     x, gate: (B, S, D), w: (D, K) — j=0 şu anki byte, j=K-1 en eski byte.
     """
-    B, S, D = x.shape
+    _, _, D = x.shape
     K = w.shape[1]
     xf = x.astype(jnp.float32)
-    wf = w.astype(jnp.float32)
-
-    acc = xf * wf[:, 0][None, None, :]
-    for j in range(1, min(K, S)):
-        acc = acc + jnp.pad(xf[:, :-j, :], ((0, 0), (j, 0), (0, 0))) * wf[:, j][None, None, :]
-
+    w_conv = w[:, ::-1][:, None, :].astype(jnp.float32)
+    acc = jax.lax.conv_general_dilated(
+        xf,
+        w_conv,
+        window_strides=(1,),
+        padding=((K - 1, 0),),
+        dimension_numbers=("NWC", "OIW", "NWC"),
+        feature_group_count=D,
+    )
     gf = gate.astype(jnp.float32)
     y = acc * (gf * jax.nn.sigmoid(gf))
     return y.astype(x.dtype)
@@ -241,11 +244,12 @@ def jax_head_wise_gated_attention(
     p: dict,
     n_heads: int,
     window_size: int = None,
+    rope_cache: tuple = None,
 ) -> jnp.ndarray:
     B, S, D = x.shape
     head_dim = D // n_heads
     partial_ratio = 1.0 if window_size is not None else 0.5
-    cos, sin = build_rope_cache(S, head_dim)
+    cos, sin = rope_cache if rope_cache is not None else build_rope_cache(S, head_dim)
 
     qkv = _linear(x, p["qkv"]["weight"]).reshape(B, S, 3, n_heads, head_dim)
     q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
@@ -271,8 +275,17 @@ def jax_gated_shortconv_layer(x: jnp.ndarray, p: dict) -> jnp.ndarray:
     return _linear(y, p["out_proj"]["weight"])
 
 
-def jax_local_byte_block(x: jnp.ndarray, p: dict, n_heads: int, swa_window: int, alpha: jax.Array) -> jnp.ndarray:
-    x = x + jax_head_wise_gated_attention(rms_norm(x, p["n1"]["weight"]), p["attn"], n_heads, window_size=swa_window)
+def jax_local_byte_block(
+    x: jnp.ndarray,
+    p: dict,
+    n_heads: int,
+    swa_window: int,
+    alpha: jax.Array,
+    rope_cache: tuple = None,
+) -> jnp.ndarray:
+    x = x + jax_head_wise_gated_attention(
+        rms_norm(x, p["n1"]["weight"]), p["attn"], n_heads, window_size=swa_window, rope_cache=rope_cache
+    )
     x = x + jax_foldable_ffn(rms_norm(x, p["n2"]["weight"]), p["ffn"], alpha)
     return x
 
@@ -283,8 +296,16 @@ def jax_local_conv_block(x: jnp.ndarray, p: dict, alpha: jax.Array) -> jnp.ndarr
     return x
 
 
-def jax_global_sandwich_block(x: jnp.ndarray, p: dict, n_heads: int, alpha: jax.Array) -> jnp.ndarray:
-    h_attn = jax_head_wise_gated_attention(rms_norm(x, p["pre_norm1"]["weight"]), p["attn"], n_heads, window_size=None)
+def jax_global_sandwich_block(
+    x: jnp.ndarray,
+    p: dict,
+    n_heads: int,
+    alpha: jax.Array,
+    rope_cache: tuple = None,
+) -> jnp.ndarray:
+    h_attn = jax_head_wise_gated_attention(
+        rms_norm(x, p["pre_norm1"]["weight"]), p["attn"], n_heads, window_size=None, rope_cache=rope_cache
+    )
     x = x + _opt_norm(h_attn, p, "post_norm1")
     h_ffn = jax_foldable_ffn(rms_norm(x, p["pre_norm2"]["weight"]), p["ffn"], alpha)
     x = x + _opt_norm(h_ffn, p, "post_norm2")
@@ -363,6 +384,7 @@ def jax_looped_core_block(
     prev_probs: jnp.ndarray = None,
     valid_mask: jnp.ndarray = None,
     detach_moe_input: bool = True,
+    swa_rope_cache: tuple = None,
 ):
     if prev_state is not None and "cross_pass_gate" in p:
         gate_in = jnp.concatenate([x, prev_state], axis=-1)
@@ -373,7 +395,9 @@ def jax_looped_core_block(
     if "conv2" in p:
         x = x + _opt_norm(jax_gated_shortconv_layer(rms_norm(x, p["n_c2_in"]["weight"]), p["conv2"]), p, "n_c2_out")
     x = x + _opt_norm(
-        jax_head_wise_gated_attention(rms_norm(x, p["n_swa_in"]["weight"]), p["swa"], n_heads, window_size=swa_window),
+        jax_head_wise_gated_attention(
+            rms_norm(x, p["n_swa_in"]["weight"]), p["swa"], n_heads, window_size=swa_window, rope_cache=swa_rope_cache
+        ),
         p, "n_swa_out",
     )
     moe_out, cur_probs, pass_load = jax_hierarchical_moe(
@@ -686,7 +710,8 @@ def _apply_global_backbone(
     detach_moe_input: bool = True,
 ):
     d_global = bp["global_out_norm"]["weight"].shape[0]
-    g = jax_global_sandwich_block(z, bp["prelude"], n_heads, alpha)
+    g_rope = build_rope_cache(z.shape[1], d_global // n_heads)
+    g = jax_global_sandwich_block(z, bp["prelude"], n_heads, alpha, rope_cache=g_rope)
 
     prev_state = None
     prev_probs = None
@@ -699,7 +724,7 @@ def _apply_global_backbone(
             g, s_emb, bp["core"], moe_state,
             alpha=alpha, n_heads=n_heads, num_experts=num_experts, top_k=top_k,
             swa_window=swa_window, prev_state=prev_state, prev_probs=prev_probs,
-            valid_mask=valid_mask, detach_moe_input=detach_moe_input,
+            valid_mask=valid_mask, detach_moe_input=detach_moe_input, swa_rope_cache=g_rope,
         )
         prev_state = g_in
         prev_probs = cur_probs
@@ -711,7 +736,7 @@ def _apply_global_backbone(
             else:
                 loop_probs.append(jnp.mean(cur_probs, axis=(0, 1)))
 
-    g = rms_norm(jax_global_sandwich_block(g, bp["postlude"], n_heads, alpha), bp["global_out_norm"]["weight"])
+    g = rms_norm(jax_global_sandwich_block(g, bp["postlude"], n_heads, alpha, rope_cache=g_rope), bp["global_out_norm"]["weight"])
     avg_load = jnp.mean(jnp.stack(pass_loads, axis=0), axis=0)
     return g, avg_load, loop_probs
 
@@ -730,9 +755,10 @@ def apply_v1(
     P = S // cfg.patch_size
     alpha_arr = jnp.asarray(alpha, dtype=jnp.float32)
 
+    loc_rope = build_rope_cache(S, cfg.d_local // cfg.n_heads)
     h = params["byte_emb"]["weight"][idx]
     for i in range(len(params["enc_blocks"])):
-        h = jax_local_byte_block(h, params["enc_blocks"][str(i)], cfg.n_heads, swa_window=64, alpha=alpha_arr)
+        h = jax_local_byte_block(h, params["enc_blocks"][str(i)], cfg.n_heads, swa_window=64, alpha=alpha_arr, rope_cache=loc_rope)
 
     h_p = h.reshape(B, P, cfg.patch_size, cfg.d_local)
     h_p_pos = h_p + params["patch_in_pos"]["weight"].reshape(1, 1, cfg.patch_size, cfg.d_local)
@@ -758,7 +784,7 @@ def apply_v1(
 
     dec_h = h + g_exp
     for i in range(len(params["dec_blocks"])):
-        dec_h = jax_local_byte_block(dec_h, params["dec_blocks"][str(i)], cfg.n_heads, swa_window=64, alpha=alpha_arr)
+        dec_h = jax_local_byte_block(dec_h, params["dec_blocks"][str(i)], cfg.n_heads, swa_window=64, alpha=alpha_arr, rope_cache=loc_rope)
     dec_norm = rms_norm(dec_h, params["out_norm"]["weight"])
     logits = _linear(dec_norm, params["lm_head"]["weight"])
 
@@ -825,9 +851,10 @@ def _apply_hnet_stage(
     dst = jnp.where(valid_b, m_t, cur_cap)
     b_idx = jnp.arange(B, dtype=jnp.int32)[:, None]
 
-    z_proj = _linear(h, sp["enc_to_inner"]["weight"])
-    d_inner = z_proj.shape[-1]
-    z_packed = jnp.zeros((B, cur_cap + 1, d_inner), dtype=z_proj.dtype).at[b_idx, dst].set(z_proj)[:, :cur_cap, :]
+    # bias=False gereği scatter sonrası enc_to_inner ve gather öncesi inner_to_dec özdeştir
+    d_in = h.shape[-1]
+    h_packed = jnp.zeros((B, cur_cap + 1, d_in), dtype=h.dtype).at[b_idx, dst].set(h)[:, :cur_cap, :]
+    z_packed = _linear(h_packed, sp["enc_to_inner"]["weight"])
     p_packed = jnp.ones((B, cur_cap + 1), dtype=jnp.float32).at[b_idx, dst].set(p)[:, :cur_cap]
     inner_valid_mask = jnp.arange(cur_cap, dtype=jnp.int32)[None, :] < M_b[:, None]
 
@@ -849,11 +876,12 @@ def _apply_hnet_stage(
         inner_stats = ()
 
     o_smooth = jax_causal_ema_scan(o_inner, p_packed)
-    o_up = jnp.take_along_axis(o_smooth, m_t[..., None], axis=1)
+    o_dec_chunks = _linear(o_smooth, sp["inner_to_dec"]["weight"])
+    o_up_dec = jnp.take_along_axis(o_dec_chunks, m_t[..., None], axis=1)
 
     c_t = jnp.where(valid_b, p, 1.0 - p)
     ste_c = (c_t + jax.lax.stop_gradient(1.0 - c_t)).astype(h.dtype)[..., None]
-    dec_in = _linear(h, sp["enc_res"]["weight"]) + ste_c * _linear(o_up, sp["inner_to_dec"]["weight"])
+    dec_in = _linear(h, sp["enc_res"]["weight"]) + ste_c * o_up_dec
 
     dec_h = dec_in
     for i in range(len(sp["dec_blocks"])):
@@ -1148,62 +1176,90 @@ def muon_hybrid_step(
     bc2 = jnp.asarray(1.0, dtype=jnp.float32) - jnp.power(jnp.asarray(b2, dtype=jnp.float32), step_num.astype(jnp.float32))
     step_size_adam = adam_lr_eff / bc1
 
-    # Yol sırasına göre her parametreye deterministik PRNG key ata
-    flat_paths_vals = []
+    # Yol sırasına göre her parametreye deterministik PRNG key ata + Muon kanonik şekil gruplaması
+    flat_items = []
 
-    def _collect(path, p):
-        flat_paths_vals.append(path)
-        return p
+    def _collect_all(p_t, g_t, s_t, prefix=""):
+        if isinstance(p_t, dict):
+            for k in p_t.keys():
+                sub = f"{prefix}.{k}" if prefix else str(k)
+                _collect_all(p_t[k], g_t[k], s_t[k], sub)
+        else:
+            flat_items.append((prefix, p_t, g_t, s_t))
 
-    _walk_map_with_path(params, _collect)
-    key_map = {path: jax.random.fold_in(key, idx) for idx, path in enumerate(flat_paths_vals)}
+    _collect_all(params, grads, opt_state["pstate"])
+    out_leaves = {}
+    muon_groups = {}
 
-    def _update_leaf(path: str, p: jnp.ndarray, g: jnp.ndarray, st: dict):
+    for idx, (path, p, g, st) in enumerate(flat_items):
+        p_key = jax.random.fold_in(key, idx)
         gf = g.astype(jnp.float32) * clip_coef
         pf = p.astype(jnp.float32)
-        p_key = key_map[path]
 
         if is_muon_param(path, p):
             buf_f = st["buf"].astype(jnp.float32) * momentum + gf
             g_nest = gf + momentum * buf_f
-            upd = zeropower_via_newtonschulz5_jax(g_nest, steps=ns_steps).astype(jnp.float32)
-            rows, cols = p.shape[-2], p.shape[-1]
-            rms_scale = 0.2 * math.sqrt(max(rows, cols))
-            p_new = pf * (1.0 - muon_lr_eff * weight_decay) - (muon_lr_eff * rms_scale) * upd
             if p.dtype == jnp.bfloat16:
                 k_p, k_b = jax.random.split(p_key)
-                p_out = bf16_sr_cast(p_new, k_p) if use_sr else p_new.astype(jnp.bfloat16)
                 buf_out = bf16_sr_cast(buf_f, k_b) if use_sr else buf_f.astype(jnp.bfloat16)
             else:
-                p_out = p_new.astype(p.dtype)
+                k_p = p_key
                 buf_out = buf_f.astype(st["buf"].dtype)
-            return p_out, {"buf": buf_out}
 
-        m_new = b1 * st["m"].astype(jnp.float32) + (1.0 - b1) * gf
-        v_new = b2 * st["v"].astype(jnp.float32) + (1.0 - b2) * (gf * gf)
-        denom = jnp.sqrt(v_new / bc2) + 1e-8
-        p_new = pf * (1.0 - adam_lr_eff * weight_decay) - step_size_adam * (m_new / denom)
-        if p.dtype == jnp.bfloat16:
-            k_p, k_m = jax.random.split(p_key)
-            p_out = bf16_sr_cast(p_new, k_p) if use_sr else p_new.astype(jnp.bfloat16)
-            m_out = bf16_sr_cast(m_new, k_m) if use_sr else m_new.astype(jnp.bfloat16)
+            r, c = p.shape[-2], p.shape[-1]
+            cnt = int(p.size) // (r * c)
+            g_mat = g_nest.reshape(cnt, r, c).astype(jnp.bfloat16)
+            if r > c:
+                g_mat = jnp.swapaxes(g_mat, -2, -1)
+                canon = (c, r)
+            else:
+                canon = (r, c)
+            muon_groups.setdefault(canon, []).append((path, p, pf, k_p, buf_out, r, c, cnt, g_mat))
         else:
-            p_out = p_new.astype(p.dtype)
-            m_out = m_new.astype(st["m"].dtype)
-        return p_out, {"m": m_out, "v": v_new}
+            m_new = b1 * st["m"].astype(jnp.float32) + (1.0 - b1) * gf
+            v_new = b2 * st["v"].astype(jnp.float32) + (1.0 - b2) * (gf * gf)
+            denom = jnp.sqrt(v_new / bc2) + 1e-8
+            p_new = pf * (1.0 - adam_lr_eff * weight_decay) - step_size_adam * (m_new / denom)
+            if p.dtype == jnp.bfloat16:
+                k_p, k_m = jax.random.split(p_key)
+                p_out = bf16_sr_cast(p_new, k_p) if use_sr else p_new.astype(jnp.bfloat16)
+                m_out = bf16_sr_cast(m_new, k_m) if use_sr else m_new.astype(jnp.bfloat16)
+            else:
+                p_out = p_new.astype(p.dtype)
+                m_out = m_new.astype(st["m"].dtype)
+            out_leaves[path] = (p_out, {"m": m_out, "v": v_new})
 
-    def _walk_update(p_t, g_t, s_t, prefix=""):
+    # Kanonik (min_d, max_d) grup başına TEK batched Newton-Schulz
+    for (min_d, max_d), items in muon_groups.items():
+        stacked = jnp.concatenate([it[8] for it in items], axis=0)
+        u_stacked = zeropower_via_newtonschulz5_jax(stacked, steps=ns_steps).astype(jnp.float32)
+        pos = 0
+        for path, p, pf, k_p, buf_out, r, c, cnt, _ in items:
+            upd = u_stacked[pos : pos + cnt]
+            pos += cnt
+            if r > c:
+                upd = jnp.swapaxes(upd, -2, -1)
+            upd = upd.reshape(p.shape)
+            rms_scale = 0.2 * math.sqrt(max(r, c))
+            p_new = pf * (1.0 - muon_lr_eff * weight_decay) - (muon_lr_eff * rms_scale) * upd
+            if p.dtype == jnp.bfloat16:
+                p_out = bf16_sr_cast(p_new, k_p) if use_sr else p_new.astype(jnp.bfloat16)
+            else:
+                p_out = p_new.astype(p.dtype)
+            out_leaves[path] = (p_out, {"buf": buf_out})
+
+    def _rebuild(p_t, prefix=""):
         if isinstance(p_t, dict):
             np_dict, ns_dict = {}, {}
-            for k in p_t.keys():
+            for k, pv in p_t.items():
                 sub = f"{prefix}.{k}" if prefix else str(k)
-                np_sub, ns_sub = _walk_update(p_t[k], g_t[k], s_t[k], sub)
+                np_sub, ns_sub = _rebuild(pv, sub)
                 np_dict[k] = np_sub
                 ns_dict[k] = ns_sub
             return np_dict, ns_dict
-        return _update_leaf(prefix, p_t, g_t, s_t)
+        return out_leaves[prefix]
 
-    new_params, new_pstate = _walk_update(params, grads, opt_state["pstate"])
+    new_params, new_pstate = _rebuild(params)
     return new_params, {"step": step_num, "pstate": new_pstate}
 
 
@@ -1595,12 +1651,12 @@ def _hnet_stage_prefill_jax(
         )
 
     o_smooth_all = jax_causal_ema_scan(o_inner, p_sel)
+    o_dec_all = _linear(o_smooth_all, sp["inner_to_dec"]["weight"])
     o_smooth = o_smooth_all[:, -1:, :].astype(jnp.float32)
-    o_up_proj = _linear(o_smooth.astype(h.dtype), sp["inner_to_dec"]["weight"])
+    o_up_proj = o_dec_all[:, -1:, :]
 
     m_t = jnp.asarray(np.cumsum(b_mask.astype(np.int32)) - 1, dtype=jnp.int32)
-    o_up = o_smooth_all[:, m_t, :]
-    dec_in = _linear(h, sp["enc_res"]["weight"]) + _linear(o_up, sp["inner_to_dec"]["weight"])
+    dec_in = _linear(h, sp["enc_res"]["weight"]) + o_dec_all[:, m_t, :]
 
     dec_h = dec_in
     dec_hists = []

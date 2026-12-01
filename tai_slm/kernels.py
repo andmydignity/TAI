@@ -144,17 +144,17 @@ def sparse_moe_dw_kernel(
         a_ids = tl.load(sorted_a_ptr + m_idx, mask=m_mask, other=0)
         b_ids = tl.load(sorted_b_ptr + m_idx, mask=m_mask, other=0)
 
-        a_ptrs = A_ptr + a_ids[None, :] * stride_am + offs_k[:, None] * stride_ak
-        a_tile_t = tl.load(a_ptrs, mask=k_mask[:, None] & m_mask[None, :], other=0.0)
+        a_ptrs = A_ptr + a_ids[:, None] * stride_am + offs_k[None, :] * stride_ak
+        a_tile = tl.load(a_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0)
 
         if APPLY_SILU_A:
-            a_f32 = a_tile_t.to(tl.float32)
-            a_tile_t = (a_f32 * tl.sigmoid(a_f32)).to(A_ptr.dtype.element_ty)
+            a_f32 = a_tile.to(tl.float32)
+            a_tile = (a_f32 * tl.sigmoid(a_f32)).to(A_ptr.dtype.element_ty)
 
         b_ptrs = B_ptr + b_ids[:, None] * stride_bm + offs_n[None, :] * stride_bn
         b_tile = tl.load(b_ptrs, mask=m_mask[:, None] & n_mask[None, :], other=0.0)
 
-        acc = tl.dot(a_tile_t, b_tile, acc)
+        acc = tl.dot(tl.trans(a_tile), b_tile, acc)
 
     dw_ptrs = dW_ptr + pid_e * stride_dwe + offs_k[:, None] * stride_dwk + offs_n[None, :] * stride_dwn
     tl.store(dw_ptrs, acc.to(dW_ptr.dtype.element_ty), mask=k_mask[:, None] & n_mask[None, :])
@@ -192,7 +192,7 @@ def moe_build_blocks_kernel(
         tl.store(padded_slots_ptr + dst_offs, slot, mask=mask)
 
 
-def prepare_moe_routing(topk_ids: torch.Tensor, num_experts: int, block_m: int = 64):
+def prepare_moe_routing(topk_ids: torch.Tensor, num_experts: int, block_m: int = 64, has_trash: bool = False):
     N, K = topk_ids.shape
     dev = topk_ids.device
     flat_experts = topk_ids.reshape(-1)
@@ -204,14 +204,16 @@ def prepare_moe_routing(topk_ids: torch.Tensor, num_experts: int, block_m: int =
     sorted_slots = flat_slots[order]
 
     # bincount CUDA'da gizli max().item() sync'i tetikler; scatter_add_ tamamen sync-sizdir!
-    counts = torch.zeros(num_experts, device=dev, dtype=torch.int32)
+    # has_trash=True iken indeks num_experts çöp kovasına gider ve gerçek bloklara eklenmez (sağ-pad skip!).
+    counts = torch.zeros(num_experts + (1 if has_trash else 0), device=dev, dtype=torch.int32)
     ones = torch.ones(flat_experts.numel(), device=dev, dtype=torch.int32)
     counts.scatter_add_(0, flat_experts.to(torch.int64), ones)
+    real_counts = counts[:num_experts]
 
-    exp_ends = torch.cumsum(counts, dim=0, dtype=torch.int32)
-    exp_starts = exp_ends - counts
+    exp_ends = torch.cumsum(real_counts, dim=0, dtype=torch.int32)
+    exp_starts = exp_ends - real_counts
 
-    blocks_per_exp = (counts + block_m - 1) // block_m
+    blocks_per_exp = (real_counts + block_m - 1) // block_m
     block_ends = torch.cumsum(blocks_per_exp, dim=0, dtype=torch.int32)
     block_starts = block_ends - blocks_per_exp
 
@@ -224,7 +226,7 @@ def prepare_moe_routing(topk_ids: torch.Tensor, num_experts: int, block_m: int =
 
     moe_build_blocks_kernel[(num_experts,)](
         sorted_toks, sorted_slots,
-        exp_starts, counts,
+        exp_starts, real_counts,
         block_starts, blocks_per_exp,
         padded_toks, padded_slots, block_expert_ids,
         BLOCK_M=block_m,
@@ -236,13 +238,13 @@ def prepare_moe_routing(topk_ids: torch.Tensor, num_experts: int, block_m: int =
 
 class TritonSparseMoEFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, X, W1, W2, topk_ids, topk_weights, detach_input: bool):
+    def forward(ctx, X, W1, W2, topk_ids, topk_weights, detach_input: bool, has_trash: bool = False):
         N, D = X.shape
         E, _, H = W1.shape
         K = topk_ids.shape[1]
         block_m = 64
 
-        routing = prepare_moe_routing(topk_ids, E, block_m=block_m)
+        routing = prepare_moe_routing(topk_ids, E, block_m=block_m, has_trash=has_trash)
         (sorted_toks, sorted_slots, exp_starts, exp_ends,
          padded_toks, padded_slots, block_expert_ids, num_m_blocks) = routing
 
@@ -261,7 +263,8 @@ class TritonSparseMoEFunction(torch.autograd.Function):
             FUSE_MODE=1, BLOCK_M=block_m,
         )
 
-        y_slots = torch.empty((N * K, D), device=X.device, dtype=X.dtype)
+        # Sağ-pad atlandığında ziyaret edilmeyen çöp satırlarda NaN kalmaması için zeros kullan!
+        y_slots = torch.zeros((N * K, D), device=X.device, dtype=X.dtype) if has_trash else torch.empty((N * K, D), device=X.device, dtype=X.dtype)
         grid2 = lambda meta: (num_m_blocks * triton.cdiv(D, meta["BLOCK_N"]),)
         sparse_moe_gemm_kernel[grid2](
             h, W2, y_slots, h,
@@ -282,7 +285,7 @@ class TritonSparseMoEFunction(torch.autograd.Function):
             sorted_toks, sorted_slots, exp_starts, exp_ends,
             padded_toks, padded_slots, block_expert_ids
         )
-        ctx.meta = (N, D, H, E, K, num_m_blocks, block_m, detach_input)
+        ctx.meta = (N, D, H, E, K, num_m_blocks, block_m, detach_input, has_trash)
         return out
 
     @staticmethod
@@ -290,7 +293,7 @@ class TritonSparseMoEFunction(torch.autograd.Function):
         (X, W1, W2, topk_weights, z1, y_slots,
          sorted_toks, sorted_slots, exp_starts, exp_ends,
          padded_toks, padded_slots, block_expert_ids) = ctx.saved_tensors
-        N, D, H, E, K, num_m_blocks, block_m, detach_input = ctx.meta
+        N, D, H, E, K, num_m_blocks, block_m, detach_input, has_trash = ctx.meta
 
         dOut = dOut.contiguous()
         d_topk_weights = (dOut.unsqueeze(1) * y_slots.view(N, K, D)).sum(dim=-1)
@@ -340,7 +343,7 @@ class TritonSparseMoEFunction(torch.autograd.Function):
         if detach_input or not ctx.needs_input_grad[0]:
             dX = None
         else:
-            dX_slots = torch.empty((N * K, D), device=X.device, dtype=X.dtype)
+            dX_slots = torch.zeros((N * K, D), device=X.device, dtype=X.dtype) if has_trash else torch.empty((N * K, D), device=X.device, dtype=X.dtype)
             W1_t = W1.transpose(1, 2)
             grid_dx = lambda meta: (num_m_blocks * triton.cdiv(D, meta["BLOCK_N"]),)
             sparse_moe_gemm_kernel[grid_dx](
@@ -355,10 +358,18 @@ class TritonSparseMoEFunction(torch.autograd.Function):
             )
             dX = dX_slots.view(N, K, D).sum(dim=1)
 
-        return dX, dW1, dW2, None, d_topk_weights, None
+        return dX, dW1, dW2, None, d_topk_weights, None, None
 
 
-def triton_sparse_moe(X, W1, W2, topk_ids, topk_weights, detach_input=True):
+def triton_sparse_moe(X, W1, W2, topk_ids, topk_weights, detach_input=True, valid_mask=None):
+    has_trash = valid_mask is not None
+    if has_trash:
+        N, K = topk_ids.shape
+        E = W1.shape[0]
+        vm = valid_mask.reshape(N)
+        topk_ids = torch.where(vm.unsqueeze(-1), topk_ids, topk_ids.new_full((), E))
+        topk_weights = torch.where(vm.unsqueeze(-1), topk_weights, torch.zeros_like(topk_weights))
+
     if not X.is_cuda:
         N, D = X.shape
         E = W1.shape[0]
@@ -379,7 +390,7 @@ def triton_sparse_moe(X, W1, W2, topk_ids, topk_weights, detach_input=True):
         K = topk_ids.shape[1]
         block_m = 64
         (_, _, _, _, padded_toks, padded_slots, block_expert_ids, num_m_blocks) = prepare_moe_routing(
-            topk_ids, E, block_m=block_m
+            topk_ids, E, block_m=block_m, has_trash=has_trash
         )
         h = torch.empty((N * K, H), device=X.device, dtype=X.dtype)
         grid1 = lambda meta: (num_m_blocks * triton.cdiv(H, meta["BLOCK_N"]),)
@@ -393,7 +404,7 @@ def triton_sparse_moe(X, W1, W2, topk_ids, topk_weights, detach_input=True):
             0, 0,
             FUSE_MODE=3, BLOCK_M=block_m,
         )
-        y_slots = torch.empty((N * K, D), device=X.device, dtype=X.dtype)
+        y_slots = torch.zeros((N * K, D), device=X.device, dtype=X.dtype) if has_trash else torch.empty((N * K, D), device=X.device, dtype=X.dtype)
         grid2 = lambda meta: (num_m_blocks * triton.cdiv(D, meta["BLOCK_N"]),)
         sparse_moe_gemm_kernel[grid2](
             h, W2, y_slots, h,
@@ -406,7 +417,7 @@ def triton_sparse_moe(X, W1, W2, topk_ids, topk_weights, detach_input=True):
             FUSE_MODE=0, BLOCK_M=block_m,
         )
         return (y_slots.view(N, K, D) * topk_weights.unsqueeze(-1)).sum(dim=1)
-    return TritonSparseMoEFunction.apply(X, W1, W2, topk_ids, topk_weights, detach_input)
+    return TritonSparseMoEFunction.apply(X, W1, W2, topk_ids, topk_weights, detach_input, has_trash)
 
 
 # =========================================================
@@ -428,6 +439,8 @@ def gated_shortconv_fwd_kernel(
     X_ptr, Gate_ptr, W_ptr, Y_ptr,
     B, S, D,
     stride_xb, stride_xs, stride_xd,
+    stride_gb, stride_gs, stride_gd,
+    stride_yb, stride_ys, stride_yd,
     stride_wd, stride_wk,
     K_SIZE: tl.constexpr,
     BLOCK_S: tl.constexpr,
@@ -442,23 +455,23 @@ def gated_shortconv_fwd_kernel(
     s_mask = offs_s < S
     d_mask = offs_d < D
 
-    base_b = pid_b * stride_xb
+    base_x = pid_b * stride_xb
     acc = tl.zeros((BLOCK_S, BLOCK_D), dtype=tl.float32)
 
     for j in tl.static_range(K_SIZE):
         t_idx = offs_s - j
         valid = (t_idx >= 0) & s_mask
-        x_ptrs = X_ptr + base_b + t_idx[:, None] * stride_xs + offs_d[None, :] * stride_xd
+        x_ptrs = X_ptr + base_x + t_idx[:, None] * stride_xs + offs_d[None, :] * stride_xd
         x_val = tl.load(x_ptrs, mask=valid[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
         w_val = tl.load(W_ptr + offs_d * stride_wd + j * stride_wk, mask=d_mask, other=0.0).to(tl.float32)
         acc += x_val * w_val[None, :]
 
     out_mask = s_mask[:, None] & d_mask[None, :]
-    out_offs = base_b + offs_s[:, None] * stride_xs + offs_d[None, :] * stride_xd
-
-    g_val = tl.load(Gate_ptr + out_offs, mask=out_mask, other=0.0).to(tl.float32)
+    g_ptrs = Gate_ptr + pid_b * stride_gb + offs_s[:, None] * stride_gs + offs_d[None, :] * stride_gd
+    g_val = tl.load(g_ptrs, mask=out_mask, other=0.0).to(tl.float32)
     y_val = acc * (g_val * tl.sigmoid(g_val))
-    tl.store(Y_ptr + out_offs, y_val.to(Y_ptr.dtype.element_ty), mask=out_mask)
+    y_ptrs = Y_ptr + pid_b * stride_yb + offs_s[:, None] * stride_ys + offs_d[None, :] * stride_yd
+    tl.store(y_ptrs, y_val.to(Y_ptr.dtype.element_ty), mask=out_mask)
 
 
 @triton.autotune(
@@ -475,12 +488,15 @@ def gated_shortconv_bwd_dconv_dgate_recomp_kernel(
     X_ptr, Gate_ptr, W_ptr, dY_ptr, dConv_ptr, dGate_ptr,
     B, S, D,
     stride_xb, stride_xs, stride_xd,
+    stride_gb, stride_gs, stride_gd,
+    stride_dyb, stride_dys, stride_dyd,
+    stride_ob, stride_os, stride_od,
     stride_wd, stride_wk,
     K_SIZE: tl.constexpr,
     BLOCK_S: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    """conv'u VRAM'de tutmadan register'da yeniden hesaplayıp dConv ve dGate üretir!"""
+    """conv'u VRAM'de tutmadan ve sıfır-kopya strided x/gate okuyarak dConv ve dGate üretir!"""
     pid_b = tl.program_id(0)
     pid_s = tl.program_id(1)
     pid_d = tl.program_id(2)
@@ -490,22 +506,24 @@ def gated_shortconv_bwd_dconv_dgate_recomp_kernel(
     s_mask = offs_s < S
     d_mask = offs_d < D
 
-    base_b = pid_b * stride_xb
+    base_x = pid_b * stride_xb
     conv = tl.zeros((BLOCK_S, BLOCK_D), dtype=tl.float32)
 
     for j in tl.static_range(K_SIZE):
         t_idx = offs_s - j
         valid = (t_idx >= 0) & s_mask
-        x_ptrs = X_ptr + base_b + t_idx[:, None] * stride_xs + offs_d[None, :] * stride_xd
+        x_ptrs = X_ptr + base_x + t_idx[:, None] * stride_xs + offs_d[None, :] * stride_xd
         x_val = tl.load(x_ptrs, mask=valid[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
         w_val = tl.load(W_ptr + offs_d * stride_wd + j * stride_wk, mask=d_mask, other=0.0).to(tl.float32)
         conv += x_val * w_val[None, :]
 
     out_mask = s_mask[:, None] & d_mask[None, :]
-    out_offs = base_b + offs_s[:, None] * stride_xs + offs_d[None, :] * stride_xd
+    dy_offs = pid_b * stride_dyb + offs_s[:, None] * stride_dys + offs_d[None, :] * stride_dyd
+    g_offs = pid_b * stride_gb + offs_s[:, None] * stride_gs + offs_d[None, :] * stride_gd
+    out_offs = pid_b * stride_ob + offs_s[:, None] * stride_os + offs_d[None, :] * stride_od
 
-    dy = tl.load(dY_ptr + out_offs, mask=out_mask, other=0.0).to(tl.float32)
-    g = tl.load(Gate_ptr + out_offs, mask=out_mask, other=0.0).to(tl.float32)
+    dy = tl.load(dY_ptr + dy_offs, mask=out_mask, other=0.0).to(tl.float32)
+    g = tl.load(Gate_ptr + g_offs, mask=out_mask, other=0.0).to(tl.float32)
 
     sig = tl.sigmoid(g)
     g_silu = g * sig
@@ -560,89 +578,108 @@ def gated_shortconv_bwd_dx_kernel(
 
 @triton.autotune(
     configs=[
-        triton.Config({"BLOCK_S": 32, "BLOCK_D": 64}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_S": 64, "BLOCK_D": 64}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_S": 64, "BLOCK_D": 128}, num_warps=8, num_stages=2),
     ],
-    key=["D"],
+    key=["D", "K_SIZE"],
 )
 @triton.jit
-def gated_shortconv_bwd_dw_kernel(
-    X_ptr, dConv_ptr, dW_ptr,
+def gated_shortconv_bwd_dw_splits_kernel(
+    X_ptr, dConv_ptr, dW_part_ptr,
     B, S, D,
     stride_xb, stride_xs, stride_xd,
-    stride_wd, stride_wk,
+    stride_dcb, stride_dcs, stride_dcd,
+    stride_pb, stride_ps, stride_pd, stride_pk,
+    SPLIT_S: tl.constexpr,
+    K_SIZE: tl.constexpr,
     BLOCK_S: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    """Tiled DRAM-coalesced dW indirgemesi (sıfır atomic_add, ekstra ara bellek yok!)."""
-    pid_d = tl.program_id(0)
-    j = tl.program_id(1)
+    """Split-S paralel tiled dW indirgemesi (sıfır atomic_add, sıfır-kopya strided x!)."""
+    pid_b = tl.program_id(0)
+    pid_sp = tl.program_id(1)
+    pid_d = tl.program_id(2)
 
     offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
     d_mask = offs_d < D
-    acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    base_x = pid_b * stride_xb
+    base_dc = pid_b * stride_dcb
+    s0 = pid_sp * SPLIT_S
+    s1 = tl.minimum(S, s0 + SPLIT_S)
+    out_base = pid_b * stride_pb + pid_sp * stride_ps
 
-    for b in range(B):
-        base_b = b * stride_xb
-        for t0 in range(j, S, BLOCK_S):
+    for j in tl.static_range(K_SIZE):
+        acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        for t0 in range(s0, s1, BLOCK_S):
             t_idx = t0 + tl.arange(0, BLOCK_S)
-            t_mask = t_idx < S
+            t_mask = (t_idx < s1) & (t_idx >= j)
             m2d = t_mask[:, None] & d_mask[None, :]
+            safe_t = tl.where(t_mask, t_idx - j, 0)
             x_tile = tl.load(
-                X_ptr + base_b + (t_idx - j)[:, None] * stride_xs + offs_d[None, :] * stride_xd,
+                X_ptr + base_x + safe_t[:, None] * stride_xs + offs_d[None, :] * stride_xd,
                 mask=m2d, other=0.0,
             ).to(tl.float32)
             dc_tile = tl.load(
-                dConv_ptr + base_b + t_idx[:, None] * stride_xs + offs_d[None, :] * stride_xd,
+                dConv_ptr + base_dc + t_idx[:, None] * stride_dcs + offs_d[None, :] * stride_dcd,
                 mask=m2d, other=0.0,
             ).to(tl.float32)
             acc += tl.sum(x_tile * dc_tile, axis=0)
-
-    tl.store(dW_ptr + offs_d * stride_wd + j * stride_wk, acc.to(dW_ptr.dtype.element_ty), mask=d_mask)
+        tl.store(
+            dW_part_ptr + out_base + offs_d * stride_pd + j * stride_pk,
+            acc, mask=d_mask,
+        )
 
 
 class TritonGatedShortConvFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, gate, w):
-        x = x.contiguous()
-        gate = gate.contiguous()
-        w = w.contiguous()
+        # .chunk(2) gibi son ekseni bitişik view'larda .contiguous() kopyası ATLANIR (-60 MB & sıfır DtoD!)
+        if x.stride(-1) != 1:
+            x = x.contiguous()
+        if gate.stride(-1) != 1:
+            gate = gate.contiguous()
+        if w.stride(-1) != 1 or not w.is_contiguous():
+            w = w.contiguous()
         B, S, D = x.shape
         K = w.shape[1]
 
-        y = torch.empty_like(x)
+        y = torch.empty((B, S, D), device=x.device, dtype=x.dtype)
         grid = lambda meta: (B, triton.cdiv(S, meta["BLOCK_S"]), triton.cdiv(D, meta["BLOCK_D"]))
         gated_shortconv_fwd_kernel[grid](
             x, gate, w, y,
             B, S, D,
             x.stride(0), x.stride(1), x.stride(2),
+            gate.stride(0), gate.stride(1), gate.stride(2),
+            y.stride(0), y.stride(1), y.stride(2),
             w.stride(0), w.stride(1),
             K_SIZE=K,
         )
-        # Ara `conv` tensörü saklanmaz -> %50 aktivasyon VRAM tasarrufu!
         ctx.save_for_backward(x, gate, w)
         return y
 
     @staticmethod
     def backward(ctx, dy):
         x, gate, w = ctx.saved_tensors
-        dy = dy.contiguous()
+        if dy.stride(-1) != 1:
+            dy = dy.contiguous()
         B, S, D = x.shape
         K = w.shape[1]
 
-        dconv = torch.empty_like(x)
-        dgate = torch.empty_like(gate)
+        dconv = torch.empty((B, S, D), device=x.device, dtype=x.dtype)
+        dgate = torch.empty((B, S, D), device=x.device, dtype=x.dtype)
         grid_dg = lambda meta: (B, triton.cdiv(S, meta["BLOCK_S"]), triton.cdiv(D, meta["BLOCK_D"]))
         gated_shortconv_bwd_dconv_dgate_recomp_kernel[grid_dg](
             x, gate, w, dy, dconv, dgate,
             B, S, D,
             x.stride(0), x.stride(1), x.stride(2),
+            gate.stride(0), gate.stride(1), gate.stride(2),
+            dy.stride(0), dy.stride(1), dy.stride(2),
+            dconv.stride(0), dconv.stride(1), dconv.stride(2),
             w.stride(0), w.stride(1),
             K_SIZE=K,
         )
 
-        dx = torch.empty_like(x)
+        dx = torch.empty((B, S, D), device=x.device, dtype=x.dtype)
         grid_dx = lambda meta: (B, triton.cdiv(S, meta["BLOCK_S"]), triton.cdiv(D, meta["BLOCK_D"]))
         gated_shortconv_bwd_dx_kernel[grid_dx](
             dconv, w, dx,
@@ -652,14 +689,19 @@ class TritonGatedShortConvFunction(torch.autograd.Function):
             K_SIZE=K,
         )
 
-        dw = torch.empty_like(w)
-        grid_dw = lambda meta: (triton.cdiv(D, meta["BLOCK_D"]), K)
-        gated_shortconv_bwd_dw_kernel[grid_dw](
-            x, dconv, dw,
+        split_s = 256
+        num_splits = triton.cdiv(S, split_s)
+        dw_part = torch.empty((B, num_splits, D, K), device=x.device, dtype=torch.float32)
+        grid_dw = lambda meta: (B, num_splits, triton.cdiv(D, meta["BLOCK_D"]))
+        gated_shortconv_bwd_dw_splits_kernel[grid_dw](
+            x, dconv, dw_part,
             B, S, D,
             x.stride(0), x.stride(1), x.stride(2),
-            dw.stride(0), dw.stride(1),
+            dconv.stride(0), dconv.stride(1), dconv.stride(2),
+            dw_part.stride(0), dw_part.stride(1), dw_part.stride(2), dw_part.stride(3),
+            SPLIT_S=split_s, K_SIZE=K,
         )
+        dw = dw_part.sum(dim=(0, 1)).to(w.dtype)
         return dx, dgate, dw
 
 
@@ -909,11 +951,400 @@ def triton_fp4_fakequant(x: torch.Tensor) -> torch.Tensor:
 
 
 # =========================================================
-# 4. TRITON KERNEL: BF16 Master Weight + Stochastic Rounding AdamW
-#    - Autotuned BLOCK_SIZE / num_warps
+# 3b. TRITON KERNEL: Plain 2L-FFN (SiLU Backward Recompute -> -72 MB VRAM!)
+# =========================================================
+@triton.autotune(
+    configs=[
+        triton.Config({"BLOCK_SIZE": 512}, num_warps=4),
+        triton.Config({"BLOCK_SIZE": 1024}, num_warps=4),
+        triton.Config({"BLOCK_SIZE": 2048}, num_warps=8),
+    ],
+    key=["n_elements"],
+    restore_value=["dH_ptr"],
+)
+@triton.jit
+def silu_recomp_bwd_kernel(
+    Z_ptr, dH_ptr, H_ptr,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Tek geçişte h=silu(z) üretir ve dH'yi yerinde dz = dH * silu'(z) üzerine yazar."""
+    pid = tl.program_id(0)
+    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offs < n_elements
+
+    z = tl.load(Z_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    dh = tl.load(dH_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    sig = tl.sigmoid(z)
+    h = z * sig
+    dz = dh * (sig * (1.0 + z * (1.0 - sig)))
+
+    tl.store(H_ptr + offs, h.to(H_ptr.dtype.element_ty), mask=mask)
+    tl.store(dH_ptr + offs, dz.to(dH_ptr.dtype.element_ty), mask=mask)
+
+
+class Plain2LFFNFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, w1: torch.Tensor, w_down: torch.Tensor):
+        z1 = torch.nn.functional.linear(x, w1)
+        h1 = torch.nn.functional.silu(z1)
+        out = torch.nn.functional.linear(h1, w_down)
+        del h1
+        ctx.save_for_backward(x, z1, w1, w_down)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x, z1, w1, w_down = ctx.saved_tensors
+        orig_shape = x.shape
+        d_in = w1.size(1)
+        h_dim = w1.size(0)
+        d_out = w_down.size(0)
+        n_rows = x.numel() // d_in
+
+        dout_2d = grad_out.reshape(n_rows, d_out).contiguous()
+        dh1 = torch.nn.functional.linear(dout_2d, w_down.t()).contiguous()
+        z1_c = z1.reshape(n_rows, h_dim).contiguous()
+        h1_buf = torch.empty((n_rows, h_dim), device=x.device, dtype=x.dtype)
+
+        n_el = n_rows * h_dim
+        grid = lambda meta: (triton.cdiv(n_el, meta["BLOCK_SIZE"]),)
+        silu_recomp_bwd_kernel[grid](z1_c, dh1, h1_buf, n_el)
+        dz1 = dh1  # Yerinde dz1 olarak güncellendi!
+
+        dw_down = dout_2d.t() @ h1_buf if ctx.needs_input_grad[2] else None
+        del h1_buf
+
+        dx = torch.nn.functional.linear(dz1, w1.t()).view(*orig_shape) if ctx.needs_input_grad[0] else None
+        if ctx.needs_input_grad[1]:
+            x_2d = x.reshape(n_rows, d_in).contiguous()
+            dw1 = dz1.t() @ x_2d
+        else:
+            dw1 = None
+        return dx, dw1, dw_down
+
+
+def triton_plain_2l_ffn(x: torch.Tensor, w1: torch.Tensor, w_down: torch.Tensor) -> torch.Tensor:
+    """Plain 2L-FFN: ileri geçişte h1=silu(z1) aktivasyonunu VRAM'de tutmaz (-72 MB)."""
+    if (not x.is_cuda) or (not torch.is_grad_enabled()) or (not any(t.requires_grad for t in (x, w1, w_down))):
+        return torch.nn.functional.linear(
+            torch.nn.functional.silu(torch.nn.functional.linear(x, w1)),
+            w_down,
+        )
+    return Plain2LFFNFunction.apply(x, w1, w_down)
+
+
+# =========================================================
+# 3c. TRITON KERNEL: Fused ChunkRouter Cosine Boundary Prob (-42 MB VRAM!)
+# =========================================================
+@triton.jit
+def cosine_boundary_fwd_kernel(
+    Q_ptr, K_ptr, P_ptr, InvQn_ptr, InvKn_ptr, Cos_ptr,
+    L, D,
+    stride_qb, stride_qs, stride_qd,
+    stride_kb, stride_ks, stride_kd,
+    stride_pb, stride_ps,
+    eps,
+    BLOCK_D: tl.constexpr,
+):
+    b = tl.program_id(0)
+    t = tl.program_id(1)
+    offs_d = tl.arange(0, BLOCK_D)
+    d_mask = offs_d < D
+
+    q = tl.load(Q_ptr + b * stride_qb + t * stride_qs + offs_d * stride_qd, mask=d_mask, other=0.0).to(tl.float32)
+    k = tl.load(K_ptr + b * stride_kb + t * stride_ks + offs_d * stride_kd, mask=d_mask, other=0.0).to(tl.float32)
+    inv_qn = 1.0 / tl.maximum(tl.sqrt(tl.sum(q * q, axis=0)), eps)
+    inv_kn = 1.0 / tl.maximum(tl.sqrt(tl.sum(k * k, axis=0)), eps)
+
+    p_off = b * stride_pb + t * stride_ps
+    tl.store(InvQn_ptr + p_off, inv_qn)
+    tl.store(InvKn_ptr + p_off, inv_kn)
+
+    if t == 0:
+        tl.store(Cos_ptr + p_off, -1.0)
+        tl.store(P_ptr + p_off, 1.0)
+    else:
+        k_prev = tl.load(K_ptr + b * stride_kb + (t - 1) * stride_ks + offs_d * stride_kd, mask=d_mask, other=0.0).to(tl.float32)
+        inv_kp = 1.0 / tl.maximum(tl.sqrt(tl.sum(k_prev * k_prev, axis=0)), eps)
+        cos = tl.sum(q * k_prev, axis=0) * inv_qn * inv_kp
+        p_raw = 0.5 * (1.0 - cos)
+        p_clamped = tl.minimum(tl.maximum(p_raw, 0.0), 1.0)
+        tl.store(Cos_ptr + p_off, cos)
+        tl.store(P_ptr + p_off, p_clamped)
+
+
+@triton.jit
+def cosine_boundary_bwd_kernel(
+    Q_ptr, K_ptr, dP_ptr, InvQn_ptr, InvKn_ptr, Cos_ptr, dQ_ptr, dK_ptr,
+    L, D,
+    stride_qb, stride_qs, stride_qd,
+    stride_kb, stride_ks, stride_kd,
+    stride_pb, stride_ps,
+    NEED_DQ: tl.constexpr,
+    NEED_DK: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    b = tl.program_id(0)
+    t = tl.program_id(1)
+    offs_d = tl.arange(0, BLOCK_D)
+    d_mask = offs_d < D
+
+    if NEED_DQ:
+        if t == 0:
+            dq = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        else:
+            p_off = b * stride_pb + t * stride_ps
+            dp = tl.load(dP_ptr + p_off).to(tl.float32)
+            cos = tl.load(Cos_ptr + p_off)
+            p_raw = 0.5 * (1.0 - cos)
+            dcos = tl.where((p_raw > 0.0) & (p_raw < 1.0), -0.5 * dp, 0.0)
+            inv_qn = tl.load(InvQn_ptr + p_off)
+            inv_kp = tl.load(InvKn_ptr + b * stride_pb + (t - 1) * stride_ps)
+            q = tl.load(Q_ptr + b * stride_qb + t * stride_qs + offs_d * stride_qd, mask=d_mask, other=0.0).to(tl.float32)
+            k_prev = tl.load(K_ptr + b * stride_kb + (t - 1) * stride_ks + offs_d * stride_kd, mask=d_mask, other=0.0).to(tl.float32)
+            q_hat = q * inv_qn
+            k_hat = k_prev * inv_kp
+            dq = dcos * inv_qn * (k_hat - cos * q_hat)
+        tl.store(dQ_ptr + b * stride_qb + t * stride_qs + offs_d * stride_qd, dq.to(dQ_ptr.dtype.element_ty), mask=d_mask)
+
+    if NEED_DK:
+        if t >= L - 1:
+            dk = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        else:
+            p_next_off = b * stride_pb + (t + 1) * stride_ps
+            dp_n = tl.load(dP_ptr + p_next_off).to(tl.float32)
+            cos_n = tl.load(Cos_ptr + p_next_off)
+            p_raw_n = 0.5 * (1.0 - cos_n)
+            dcos_n = tl.where((p_raw_n > 0.0) & (p_raw_n < 1.0), -0.5 * dp_n, 0.0)
+            inv_qn_n = tl.load(InvQn_ptr + p_next_off)
+            inv_kn = tl.load(InvKn_ptr + b * stride_pb + t * stride_ps)
+            q_next = tl.load(Q_ptr + b * stride_qb + (t + 1) * stride_qs + offs_d * stride_qd, mask=d_mask, other=0.0).to(tl.float32)
+            k_cur = tl.load(K_ptr + b * stride_kb + t * stride_ks + offs_d * stride_kd, mask=d_mask, other=0.0).to(tl.float32)
+            q_hat_n = q_next * inv_qn_n
+            k_hat = k_cur * inv_kn
+            dk = dcos_n * inv_kn * (q_hat_n - cos_n * k_hat)
+        tl.store(dK_ptr + b * stride_kb + t * stride_ks + offs_d * stride_kd, dk.to(dK_ptr.dtype.element_ty), mask=d_mask)
+
+
+class TritonCosineBoundaryFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q_raw: torch.Tensor, k_raw: torch.Tensor, eps: float):
+        q_c = q_raw.contiguous()
+        k_c = k_raw.contiguous()
+        B, L, D = q_c.shape
+        p = torch.empty((B, L), device=q_c.device, dtype=torch.float32)
+        inv_qn = torch.empty((B, L), device=q_c.device, dtype=torch.float32)
+        inv_kn = torch.empty((B, L), device=q_c.device, dtype=torch.float32)
+        cos_raw = torch.empty((B, L), device=q_c.device, dtype=torch.float32)
+
+        block_d = triton.next_power_of_2(D)
+        warps = 2 if block_d <= 128 else (4 if block_d <= 512 else 8)
+        cosine_boundary_fwd_kernel[(B, L)](
+            q_c, k_c, p, inv_qn, inv_kn, cos_raw,
+            L, D,
+            q_c.stride(0), q_c.stride(1), q_c.stride(2),
+            k_c.stride(0), k_c.stride(1), k_c.stride(2),
+            p.stride(0), p.stride(1),
+            float(eps),
+            BLOCK_D=block_d,
+            num_warps=warps,
+        )
+        ctx.save_for_backward(q_c, k_c, inv_qn, inv_kn, cos_raw)
+        ctx.meta = (L, D, block_d, warps)
+        return p
+
+    @staticmethod
+    def backward(ctx, dP: torch.Tensor):
+        q_c, k_c, inv_qn, inv_kn, cos_raw = ctx.saved_tensors
+        L, D, block_d, warps = ctx.meta
+        B = q_c.size(0)
+        dP_c = dP.contiguous()
+        need_dq = ctx.needs_input_grad[0]
+        need_dk = ctx.needs_input_grad[1]
+
+        dq = torch.empty_like(q_c) if need_dq else q_c
+        dk = torch.empty_like(k_c) if need_dk else k_c
+        cosine_boundary_bwd_kernel[(B, L)](
+            q_c, k_c, dP_c, inv_qn, inv_kn, cos_raw, dq, dk,
+            L, D,
+            q_c.stride(0), q_c.stride(1), q_c.stride(2),
+            k_c.stride(0), k_c.stride(1), k_c.stride(2),
+            dP_c.stride(0), dP_c.stride(1),
+            NEED_DQ=need_dq, NEED_DK=need_dk,
+            BLOCK_D=block_d,
+            num_warps=warps,
+        )
+        return (dq if need_dq else None), (dk if need_dk else None), None
+
+
+def triton_cosine_boundary_prob(q_raw: torch.Tensor, k_raw: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """ChunkRouter için sıfır ara FP32 q/k normalizasyonlu Triton kosinüs sınır olasılığı."""
+    B, L, D = q_raw.shape
+    if (not q_raw.is_cuda) or L <= 1 or D > 1024:
+        q = torch.nn.functional.normalize(q_raw.float(), dim=-1, eps=eps)
+        k = torch.nn.functional.normalize(k_raw.float(), dim=-1, eps=eps)
+        p0 = torch.ones((B, 1), device=q_raw.device, dtype=torch.float32)
+        if L > 1:
+            cos_sim = (q[:, 1:, :] * k[:, :-1, :]).sum(dim=-1)
+            return torch.cat([p0, 0.5 * (1.0 - cos_sim)], dim=1).clamp(0.0, 1.0)
+        return p0
+    return TritonCosineBoundaryFunction.apply(q_raw, k_raw, eps)
+
+
+# =========================================================
+# 3d. BELLEK OPTİMİZASYONU: Chunked Linear + Cross-Entropy (-125 MB VRAM!)
+# =========================================================
+class ChunkedLinearCEFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor, chunk_size: int, k_per_row: int, ignore_index: int):
+        N, D = x.shape
+        V = weight.size(0) // k_per_row
+        loss_sum = torch.zeros((), device=x.device, dtype=torch.float32)
+        valid_sum = torch.zeros((), device=x.device, dtype=torch.float32)
+
+        with torch.no_grad():
+            for i in range(0, N, chunk_size):
+                j = min(N, i + chunk_size)
+                logits_c = torch.nn.functional.linear(x[i:j], weight).reshape(-1, V)
+                tgt_c = targets[i:j].reshape(-1)
+                if ignore_index is not None:
+                    valid_c = tgt_c != ignore_index
+                    safe_tgt = torch.where(valid_c, tgt_c, torch.zeros_like(tgt_c))
+                    nll = torch.nn.functional.cross_entropy(logits_c, safe_tgt, reduction="none")
+                    vm = valid_c.float()
+                    loss_sum.add_((nll * vm).sum())
+                    valid_sum.add_(vm.sum())
+                else:
+                    nll = torch.nn.functional.cross_entropy(logits_c, tgt_c, reduction="sum")
+                    loss_sum.add_(nll.float())
+                    valid_sum.add_(float(tgt_c.numel()))
+
+        ctx.save_for_backward(x, weight, targets, valid_sum)
+        ctx.meta = (chunk_size, k_per_row, ignore_index, V)
+        return loss_sum / valid_sum.clamp(min=1.0)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x, weight, targets, valid_sum = ctx.saved_tensors
+        chunk_size, k_per_row, ignore_index, V = ctx.meta
+        N, D = x.shape
+        scale = grad_out.float() / valid_sum.clamp(min=1.0)
+
+        need_x = ctx.needs_input_grad[0]
+        need_w = ctx.needs_input_grad[1]
+        dx = torch.empty_like(x) if need_x else None
+        dw_f32 = torch.zeros_like(weight, dtype=torch.float32) if need_w else None
+
+        with torch.no_grad():
+            neg_one = torch.full((chunk_size * k_per_row, 1), -1.0, device=x.device, dtype=torch.float32)
+            for i in range(0, N, chunk_size):
+                j = min(N, i + chunk_size)
+                x_c = x[i:j]
+                logits_c = torch.nn.functional.linear(x_c, weight).reshape(-1, V)
+                probs = torch.softmax(logits_c.float(), dim=-1)
+                tgt_c = targets[i:j].reshape(-1)
+                n_sub = probs.size(0)
+                if ignore_index is not None:
+                    valid_c = tgt_c != ignore_index
+                    safe_tgt = torch.where(valid_c, tgt_c, torch.zeros_like(tgt_c))
+                    probs.scatter_add_(1, safe_tgt.unsqueeze(1), neg_one[:n_sub])
+                    row_scale = (valid_c.float() * scale).unsqueeze(1)
+                else:
+                    probs.scatter_add_(1, tgt_c.unsqueeze(1), neg_one[:n_sub])
+                    row_scale = scale
+
+                dlogits = (probs * row_scale).to(x.dtype).reshape(j - i, k_per_row * V)
+                if need_x:
+                    dx[i:j] = torch.nn.functional.linear(dlogits, weight.t())
+                if need_w:
+                    dw_f32.add_((dlogits.t() @ x_c).float())
+
+        dw = dw_f32.to(weight.dtype) if need_w else None
+        return dx, dw, None, None, None, None
+
+
+def chunked_linear_cross_entropy(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    chunk_size: int = 2048,
+    k_per_row: int = 1,
+    ignore_index: int = -100,
+) -> torch.Tensor:
+    """Dev logit tensörlerini bellekte açmadan parçalı (chunked) Linear + CrossEntropy hesaplar."""
+    return ChunkedLinearCEFunction.apply(x, weight, targets, chunk_size, k_per_row, ignore_index)
+
+
+# =========================================================
+# 4. TRITON KERNEL: BF16 Master Weight + Stochastic Rounding AdamW (Gruplu & Tekil)
+#    - Autotuned BLOCK_SIZE / num_warps + Multi-tensor pointer-array gruplu kernel
 #    - Streaming eviction_policy="evict_first" (L2 cache kirletmez!)
 #    - Opsiyonel BF16-SR momentum (m): Optimizer VRAM & DRAM trafiği %25 azalır!
 # =========================================================
+@triton.jit
+def _fp32_to_bf16_sr(x_f32, seed, offs):
+    bits = x_f32.to(tl.uint32, bitcast=True)
+    is_fin = (bits & 0x7F800000) != 0x7F800000
+    rand16 = tl.randint(seed, offs).to(tl.uint32) & 0x0000FFFF
+    return tl.where(is_fin, (bits + rand16) & 0xFFFF0000, bits).to(tl.float32, bitcast=True).to(tl.bfloat16)
+
+
+@triton.jit
+def bf16_sr_adamw_grouped_kernel(
+    p_ptrs_ptr, g_ptrs_ptr, m_ptrs_ptr, v_ptrs_ptr,
+    n_elems_ptr, block_tid_ptr, block_off_ptr,
+    lr_ptr, bc1_ptr, bc2_ptr, step_ptr,
+    beta1, beta2, eps, wd,
+    USE_SR: tl.constexpr,
+    M_IS_BF16: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Tek kernel fırlatmasında tüm BF16 AdamW tensörlerini günceller (CUDA Graph uyumlu)."""
+    pid = tl.program_id(0)
+    tid = tl.load(block_tid_ptr + pid)
+    off0 = tl.load(block_off_ptr + pid)
+    n_el = tl.load(n_elems_ptr + tid)
+
+    p_ptr = tl.load(p_ptrs_ptr + tid).to(tl.pointer_type(tl.bfloat16))
+    g_ptr = tl.load(g_ptrs_ptr + tid).to(tl.pointer_type(tl.bfloat16))
+    v_ptr = tl.load(v_ptrs_ptr + tid).to(tl.pointer_type(tl.float32))
+    if M_IS_BF16:
+        m_ptr = tl.load(m_ptrs_ptr + tid).to(tl.pointer_type(tl.bfloat16))
+    else:
+        m_ptr = tl.load(m_ptrs_ptr + tid).to(tl.pointer_type(tl.float32))
+
+    offs = off0 + tl.arange(0, BLOCK_SIZE)
+    mask = offs < n_el
+
+    lr = tl.load(lr_ptr)
+    bc1 = tl.load(bc1_ptr)
+    bc2 = tl.load(bc2_ptr)
+    step_val = tl.load(step_ptr)
+    seed = (step_val * 1000003 + tid * 9176) & 0x7FFFFFFF
+
+    p = tl.load(p_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    g = tl.load(g_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    m = tl.load(m_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    v = tl.load(v_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+
+    m = beta1 * m + (1.0 - beta1) * g
+    v = beta2 * v + (1.0 - beta2) * g * g
+    m_hat = m / bc1
+    v_hat = v / bc2
+    p_new = p * (1.0 - lr * wd) - lr * m_hat / (tl.sqrt(v_hat) + eps)
+
+    if M_IS_BF16:
+        m_bf16 = _fp32_to_bf16_sr(m, seed ^ 0x5A5A5A5A, offs) if USE_SR else m.to(tl.bfloat16)
+        tl.store(m_ptr + offs, m_bf16, mask=mask, eviction_policy="evict_first")
+    else:
+        tl.store(m_ptr + offs, m, mask=mask, eviction_policy="evict_first")
+
+    tl.store(v_ptr + offs, v, mask=mask, eviction_policy="evict_first")
+    p_bf16 = _fp32_to_bf16_sr(p_new, seed, offs) if USE_SR else p_new.to(tl.bfloat16)
+    tl.store(p_ptr + offs, p_bf16, mask=mask, eviction_policy="evict_first")
+
+
 @triton.autotune(
     configs=[
         triton.Config({"BLOCK_SIZE": 512}, num_warps=4),
@@ -958,35 +1389,29 @@ def bf16_sr_adamw_kernel(
 
     # Momentum m: BF16 seçiliyse SR ile yaz (DRAM bant genişliği kazancı)
     if M_IS_BF16:
-        if USE_SR:
-            mbits = m.to(tl.uint32, bitcast=True)
-            mfin = (mbits & 0x7F800000) != 0x7F800000
-            mrand = tl.randint(seed ^ 0x5A5A5A5A, offs).to(tl.uint32) & 0x0000FFFF
-            m_bf16 = tl.where(mfin, (mbits + mrand) & 0xFFFF0000, mbits).to(tl.float32, bitcast=True).to(tl.bfloat16)
-        else:
-            m_bf16 = m.to(tl.bfloat16)
+        m_bf16 = _fp32_to_bf16_sr(m, seed ^ 0x5A5A5A5A, offs) if USE_SR else m.to(tl.bfloat16)
         tl.store(M_ptr + offs, m_bf16, mask=mask, eviction_policy="evict_first")
     else:
         tl.store(M_ptr + offs, m, mask=mask, eviction_policy="evict_first")
 
     tl.store(V_ptr + offs, v, mask=mask, eviction_policy="evict_first")
-
-    if USE_SR:
-        bits = p_new.to(tl.uint32, bitcast=True)
-        is_finite = (bits & 0x7F800000) != 0x7F800000
-        rand16 = tl.randint(seed, offs).to(tl.uint32) & 0x0000FFFF
-        sr_bits = (bits + rand16) & 0xFFFF0000
-        final_bits = tl.where(is_finite, sr_bits, bits)
-        p_bf16 = final_bits.to(tl.float32, bitcast=True).to(tl.bfloat16)
-    else:
-        p_bf16 = p_new.to(tl.bfloat16)
-
+    p_bf16 = _fp32_to_bf16_sr(p_new, seed, offs) if USE_SR else p_new.to(tl.bfloat16)
     tl.store(P_ptr + offs, p_bf16, mask=mask, eviction_policy="evict_first")
+
+
+def _build_multi_tensor_chunks(tensors, block_size: int = 1024):
+    tids, offs, n_elems = [], [], []
+    for tid, n in enumerate(tensors):
+        n_elems.append(n)
+        for off in range(0, n, block_size):
+            tids.append(tid)
+            offs.append(off)
+    return n_elems, tids, offs
 
 
 class BF16SRAdamW(torch.optim.Optimizer):
     """
-    Saf BF16 Master Weight AdamW + Triton Bit-Seviyesi Stochastic Rounding (CUDA Graph uyumlu!).
+    Saf BF16 Master Weight AdamW + Triton Bit-Seviyesi Stochastic Rounding (Gruplu & CUDA Graph uyumlu!).
     - Master weight: BF16 (2 B/param)
     - Momentum m: varsayılan BF16+SR (2 B/param -> DRAM/VRAM tasarrufu!)
     - Varyans v: FP32 (4 B/param -> sayısal kararlılık)
@@ -1005,6 +1430,7 @@ class BF16SRAdamW(torch.optim.Optimizer):
         self._bc1_t = None
         self._bc2_t = None
         self._step_t = None
+        self._grouped_cache = {}
 
     def _ensure_gpu_scalars(self, device: torch.device):
         if self._lr_t is None:
@@ -1016,17 +1442,27 @@ class BF16SRAdamW(torch.optim.Optimizer):
             self._bc2_t = torch.tensor(1.0, dtype=torch.float32, device=device)
             self._step_t = torch.tensor(0, dtype=torch.int32, device=device)
 
+    def set_lr(self, lr: float):
+        for g in self.param_groups:
+            g["lr"] = lr
+        if self._lr_t is not None:
+            self._lr_t.fill_(lr)
+
     @torch.no_grad()
     def step(self):
         self._step_count += 1
         m_is_bf16 = (self.m_dtype == torch.bfloat16)
         scalars_updated = False
-        for group in self.param_groups:
+        block_size = 1024
+
+        for g_idx, group in enumerate(self.param_groups):
             lr = group["lr"]
             beta1, beta2 = group["betas"]
             eps = group["eps"]
             wd = group["weight_decay"]
 
+            batched_items = []
+            fallback_items = []
             for p_idx, p in enumerate(group["params"]):
                 if p.grad is None:
                     continue
@@ -1042,13 +1478,51 @@ class BF16SRAdamW(torch.optim.Optimizer):
                         self._lr_t.fill_(lr)
                     scalars_updated = True
 
-                g = p.grad.contiguous()
                 state = self.state[p]
                 if "m" not in state:
                     state["m"] = torch.zeros_like(p, dtype=self.m_dtype)
                     state["v"] = torch.zeros_like(p, dtype=torch.float32)
+                g_t = p.grad
+                if p.is_cuda and p.is_contiguous() and g_t.is_contiguous() and state["m"].is_contiguous() and state["v"].is_contiguous():
+                    batched_items.append((p, g_t, state["m"], state["v"]))
+                else:
+                    fallback_items.append((p_idx, p, g_t.contiguous(), state["m"], state["v"]))
 
-                m, v = state["m"], state["v"]
+            if batched_items:
+                dev = batched_items[0][0].device
+                sig = tuple((p.data_ptr(), g.data_ptr(), m.data_ptr(), v.data_ptr(), p.numel()) for p, g, m, v in batched_items)
+                cached = self._grouped_cache.get(g_idx)
+                if cached is None or cached["sig"] != sig:
+                    p_ptrs = torch.tensor([x[0].data_ptr() for x in batched_items], device=dev, dtype=torch.int64)
+                    g_ptrs = torch.tensor([x[1].data_ptr() for x in batched_items], device=dev, dtype=torch.int64)
+                    m_ptrs = torch.tensor([x[2].data_ptr() for x in batched_items], device=dev, dtype=torch.int64)
+                    v_ptrs = torch.tensor([x[3].data_ptr() for x in batched_items], device=dev, dtype=torch.int64)
+                    n_list, tids, offs = _build_multi_tensor_chunks([x[4] for x in sig], block_size=block_size)
+                    cached = {
+                        "sig": sig,
+                        "p_ptrs": p_ptrs,
+                        "g_ptrs": g_ptrs,
+                        "m_ptrs": m_ptrs,
+                        "v_ptrs": v_ptrs,
+                        "n_elems": torch.tensor(n_list, device=dev, dtype=torch.int32),
+                        "block_tids": torch.tensor(tids, device=dev, dtype=torch.int32),
+                        "block_offs": torch.tensor(offs, device=dev, dtype=torch.int32),
+                        "num_blocks": len(tids),
+                    }
+                    self._grouped_cache[g_idx] = cached
+
+                bf16_sr_adamw_grouped_kernel[(cached["num_blocks"],)](
+                    cached["p_ptrs"], cached["g_ptrs"], cached["m_ptrs"], cached["v_ptrs"],
+                    cached["n_elems"], cached["block_tids"], cached["block_offs"],
+                    self._lr_t, self._bc1_t, self._bc2_t, self._step_t,
+                    beta1, beta2, eps, wd,
+                    USE_SR=self.use_sr,
+                    M_IS_BF16=m_is_bf16,
+                    BLOCK_SIZE=block_size,
+                    num_warps=4,
+                )
+
+            for p_idx, p, g, m, v in fallback_items:
                 n = p.numel()
                 grid = lambda meta: (triton.cdiv(n, meta["BLOCK_SIZE"]),)
                 bf16_sr_adamw_kernel[grid](
@@ -1064,11 +1538,78 @@ class BF16SRAdamW(torch.optim.Optimizer):
 
 # =========================================================
 # 5. TRITON KERNEL: BF16 Master Weight + Stochastic Rounding Muon Hybrid
-#    - 2D gizli ağırlıklar & 3D MoE uzmanları (E, D, H) için:
-#      Batched BF16 Newton-Schulz (Tensor Core) + Triton SR güncelleme!
+#    - Şekil-gruplu batched BF16 Newton-Schulz + tekil pointer-array Triton SR!
 #    - Toplam bellek (Muon param): 2 B (BF16 weight) + 2 B (BF16-SR buf) = 4 B/param!
 #    - Embedding / LM Head / Router / Norm / 1D için: BF16SRAdamW!
 # =========================================================
+@triton.jit
+def bf16_sr_muon_momentum_grouped_kernel(
+    g_ptrs_ptr, buf_ptrs_ptr, nest_ptrs_ptr,
+    n_elems_ptr, block_tid_ptr, block_off_ptr,
+    step_ptr, beta,
+    USE_SR: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Tek kernel fırlatmasında tüm Muon momentum buffer'larını (BF16-SR) ve Nesterov girdisini üretir."""
+    pid = tl.program_id(0)
+    tid = tl.load(block_tid_ptr + pid)
+    off0 = tl.load(block_off_ptr + pid)
+    n_el = tl.load(n_elems_ptr + tid)
+
+    g_ptr = tl.load(g_ptrs_ptr + tid).to(tl.pointer_type(tl.bfloat16))
+    buf_ptr = tl.load(buf_ptrs_ptr + tid).to(tl.pointer_type(tl.bfloat16))
+    nest_ptr = tl.load(nest_ptrs_ptr + tid).to(tl.pointer_type(tl.bfloat16))
+
+    offs = off0 + tl.arange(0, BLOCK_SIZE)
+    mask = offs < n_el
+    step_val = tl.load(step_ptr)
+    seed = (step_val * 1000003 + tid * 9176 + 313) & 0x7FFFFFFF
+
+    g = tl.load(g_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    b = tl.load(buf_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+
+    b_new = beta * b + g
+    b_bf16 = _fp32_to_bf16_sr(b_new, seed, offs) if USE_SR else b_new.to(tl.bfloat16)
+    tl.store(buf_ptr + offs, b_bf16, mask=mask, eviction_policy="evict_first")
+
+    g_nest = g + beta * b_new
+    tl.store(nest_ptr + offs, g_nest.to(tl.bfloat16), mask=mask, eviction_policy="evict_first")
+
+
+@triton.jit
+def bf16_sr_muon_apply_grouped_kernel(
+    p_ptrs_ptr, u_ptrs_ptr, rms_scales_ptr,
+    n_elems_ptr, block_tid_ptr, block_off_ptr,
+    lr_ptr, step_ptr, wd,
+    USE_SR: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Tek kernel fırlatmasında tüm Muon parametrelerine BF16-SR güncellemeyi uygular."""
+    pid = tl.program_id(0)
+    tid = tl.load(block_tid_ptr + pid)
+    off0 = tl.load(block_off_ptr + pid)
+    n_el = tl.load(n_elems_ptr + tid)
+    rms_scale = tl.load(rms_scales_ptr + tid)
+
+    p_ptr = tl.load(p_ptrs_ptr + tid).to(tl.pointer_type(tl.bfloat16))
+    u_ptr = tl.load(u_ptrs_ptr + tid).to(tl.pointer_type(tl.bfloat16))
+
+    offs = off0 + tl.arange(0, BLOCK_SIZE)
+    mask = offs < n_el
+    lr = tl.load(lr_ptr)
+    step_val = tl.load(step_ptr)
+    decay_factor = 1.0 - lr * wd
+    lr_scaled = lr * rms_scale
+    seed = (step_val * 1000003 + tid * 9176 + 777) & 0x7FFFFFFF
+
+    p = tl.load(p_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    u = tl.load(u_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    p_new = p * decay_factor - lr_scaled * u
+
+    p_bf16 = _fp32_to_bf16_sr(p_new, seed, offs) if USE_SR else p_new.to(tl.bfloat16)
+    tl.store(p_ptr + offs, p_bf16, mask=mask, eviction_policy="evict_first")
+
+
 @triton.autotune(
     configs=[
         triton.Config({"BLOCK_SIZE": 512}, num_warps=4),
@@ -1103,15 +1644,7 @@ def bf16_sr_muon_apply_kernel(
     u = tl.load(U_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     p_new = p * decay_factor - lr_scaled * u
 
-    if USE_SR:
-        bits = p_new.to(tl.uint32, bitcast=True)
-        is_finite = (bits & 0x7F800000) != 0x7F800000
-        rand16 = tl.randint(seed, offs).to(tl.uint32) & 0x0000FFFF
-        sr_bits = (bits + rand16) & 0xFFFF0000
-        p_bf16 = tl.where(is_finite, sr_bits, bits).to(tl.float32, bitcast=True).to(tl.bfloat16)
-    else:
-        p_bf16 = p_new.to(tl.bfloat16)
-
+    p_bf16 = _fp32_to_bf16_sr(p_new, seed, offs) if USE_SR else p_new.to(tl.bfloat16)
     tl.store(P_ptr + offs, p_bf16, mask=mask, eviction_policy="evict_first")
 
 
@@ -1160,7 +1693,7 @@ def split_muon_adam_params(model: torch.nn.Module):
 
 class BF16SRMuonHybrid(torch.optim.Optimizer):
     """
-    Varsayılan Hibrit Optimizer (CUDA Graph uyumlu!):
+    Varsayılan Hibrit Optimizer (Şekil-Gruplu Batched NS + CUDA Graph uyumlu!):
     - Gizli 2D/3D matrisler: Muon (BF16 Newton-Schulz + Triton Bit-Seviyesi SR, 4 B/param!)
     - Embedding / LM Head / Router / 1D: BF16SRAdamW (8 B/param!)
     """
@@ -1188,6 +1721,7 @@ class BF16SRMuonHybrid(torch.optim.Optimizer):
         self._graph_mode = False
         self._muon_lr_t = None
         self._step_t = None
+        self._batched_cache = {}
         defaults = dict(lr=lr, momentum=momentum, weight_decay=weight_decay)
         super().__init__(self.muon_params, defaults)
 
@@ -1235,6 +1769,8 @@ class BF16SRMuonHybrid(torch.optim.Optimizer):
         self.muon_params = new_muon
         self.param_groups[0]["params"] = new_muon
         self.adam_opt.param_groups[0]["params"] = new_adam
+        self._batched_cache.clear()
+        self.adam_opt._grouped_cache.clear()
 
     @torch.no_grad()
     def step(self):
@@ -1242,11 +1778,15 @@ class BF16SRMuonHybrid(torch.optim.Optimizer):
         self.adam_opt.step()
 
         scalars_updated = False
-        for group in self.param_groups:
+        block_size = 1024
+
+        for g_idx, group in enumerate(self.param_groups):
             lr = group["lr"]
             beta = group["momentum"]
             wd = group["weight_decay"]
 
+            batched_items = []
+            fallback_items = []
             for p_idx, p in enumerate(group["params"]):
                 if p.grad is None:
                     continue
@@ -1258,25 +1798,97 @@ class BF16SRMuonHybrid(torch.optim.Optimizer):
                         self._muon_lr_t.fill_(lr)
                     scalars_updated = True
 
-                g = p.grad
                 state = self.state[p]
                 if "buf" not in state:
                     state["buf"] = torch.zeros_like(p, dtype=torch.bfloat16)
                 buf = state["buf"]
+                g = p.grad
+                if p.is_cuda and p.is_contiguous() and g.is_contiguous() and buf.is_contiguous():
+                    batched_items.append((p, g, buf))
+                else:
+                    fallback_items.append((p_idx, p, g.contiguous(), buf))
 
-                # Momentum güncellemesi (FP32 ara hesap -> BF16 buf)
+            if batched_items:
+                dev = batched_items[0][0].device
+                sig = tuple((p.data_ptr(), g.data_ptr(), buf.data_ptr(), p.shape) for p, g, buf in batched_items)
+                cached = self._batched_cache.get(g_idx)
+                if cached is None or cached["sig"] != sig:
+                    # Parametreleri tam (rows, cols) şekline göre grupla ki work_buf içinde bitişik dursunlar
+                    shape_groups = {}
+                    for orig_i, (p, g, buf) in enumerate(batched_items):
+                        sh = (p.shape[-2], p.shape[-1])
+                        shape_groups.setdefault(sh, []).append((orig_i, p, g, buf))
+
+                    ordered = []
+                    group_spans = []
+                    total_elems = 0
+                    for (r, c), items in shape_groups.items():
+                        elem_start = total_elems
+                        n_slices_g = 0
+                        for _, p, g, buf in items:
+                            n = p.numel()
+                            ordered.append((p, g, buf, n, 0.2 * math.sqrt(max(r, c))))
+                            total_elems += n
+                            n_slices_g += n // (r * c)
+                        group_spans.append((elem_start, total_elems, n_slices_g, r, c))
+
+                    work_buf = torch.empty((total_elems,), device=dev, dtype=torch.bfloat16)
+                    nest_views = []
+                    off_e = 0
+                    for p, g, buf, n, _ in ordered:
+                        nest_views.append(work_buf[off_e : off_e + n])
+                        off_e += n
+
+                    n_list, tids, offs = _build_multi_tensor_chunks([x[3] for x in ordered], block_size=block_size)
+                    cached = {
+                        "sig": sig,
+                        "work_buf": work_buf,
+                        "group_spans": group_spans,
+                        "p_ptrs": torch.tensor([x[0].data_ptr() for x in ordered], device=dev, dtype=torch.int64),
+                        "g_ptrs": torch.tensor([x[1].data_ptr() for x in ordered], device=dev, dtype=torch.int64),
+                        "buf_ptrs": torch.tensor([x[2].data_ptr() for x in ordered], device=dev, dtype=torch.int64),
+                        "u_ptrs": torch.tensor([v.data_ptr() for v in nest_views], device=dev, dtype=torch.int64),
+                        "rms_scales": torch.tensor([x[4] for x in ordered], device=dev, dtype=torch.float32),
+                        "n_elems": torch.tensor(n_list, device=dev, dtype=torch.int32),
+                        "block_tids": torch.tensor(tids, device=dev, dtype=torch.int32),
+                        "block_offs": torch.tensor(offs, device=dev, dtype=torch.int32),
+                        "num_blocks": len(tids),
+                    }
+                    self._batched_cache[g_idx] = cached
+
+                # 1) Tüm Muon parametrelerinde tek kernel'da BF16-SR momentum + Nesterov
+                bf16_sr_muon_momentum_grouped_kernel[(cached["num_blocks"],)](
+                    cached["g_ptrs"], cached["buf_ptrs"], cached["u_ptrs"],
+                    cached["n_elems"], cached["block_tids"], cached["block_offs"],
+                    self._step_t, beta,
+                    USE_SR=self.use_sr,
+                    BLOCK_SIZE=block_size,
+                    num_warps=4,
+                )
+
+                # 2) Şekil grubu başına TEK batched Newton-Schulz (39 yerine ~9 çağrı)
+                wb = cached["work_buf"]
+                for s0, s1, n_sl, r, c in cached["group_spans"]:
+                    blk = wb[s0:s1].view(n_sl, r, c)
+                    blk.copy_(zeropower_via_newtonschulz5(blk, steps=self.ns_steps))
+
+                # 3) Tüm Muon parametrelerine tek kernel'da BF16-SR güncelleme
+                bf16_sr_muon_apply_grouped_kernel[(cached["num_blocks"],)](
+                    cached["p_ptrs"], cached["u_ptrs"], cached["rms_scales"],
+                    cached["n_elems"], cached["block_tids"], cached["block_offs"],
+                    self._muon_lr_t, self._step_t, wd,
+                    USE_SR=self.use_sr,
+                    BLOCK_SIZE=block_size,
+                    num_warps=4,
+                )
+
+            for p_idx, p, g, buf in fallback_items:
                 buf_f32 = buf.float().mul_(beta).add_(g.float())
                 buf.copy_(buf_f32.to(torch.bfloat16))
-                # Nesterov lookahead
                 g_nest = g.float() + beta * buf_f32
-
-                # Batched BF16 Tensor Core Newton-Schulz (2D veya 3D MoE)
                 update = zeropower_via_newtonschulz5(g_nest, steps=self.ns_steps).contiguous()
-
-                # Moonlight / Muon RMS-uyumlu boyut ölçeklemesi
                 rows, cols = p.shape[-2], p.shape[-1]
                 rms_scale = 0.2 * math.sqrt(max(rows, cols))
-
                 n = p.numel()
                 grid = lambda meta: (triton.cdiv(n, meta["BLOCK_SIZE"]),)
                 bf16_sr_muon_apply_kernel[grid](

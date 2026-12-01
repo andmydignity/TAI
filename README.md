@@ -13,7 +13,7 @@ Tokenizer'sız (ham UTF-8 byte akışı, `vocab=256`), az parametreyle yüksek v
 TAI/
 ├── tai_slm/                 # Doğrudan kopyalanabilir bağımsız proto-library paketi
 │   ├── __init__.py          # Birleşik fabrika build_model("v1"|"v2") & opsiyonel Torch guard
-│   ├── kernels.py           # Autotuned Triton (Sparse MoE, ShortConv, Causal EMA, FP4 E2M1, BF16-SR Muon/AdamW) + CPU fallback
+│   ├── kernels.py           # Autotuned Triton (Sparse MoE PadSkip, Strided ShortConv, Causal EMA, Plain 2L-FFN, CosineBoundary, ChunkedLinearCE, FP4 E2M1, Grouped BF16-SR Muon/AdamW) + CPU fallback
 │   ├── model.py             # v1.1 (TAISLM) ve ortak bloklar (FoldableFFN, HeadWiseGatedAttention, HierarchicalLoopedMoE)
 │   ├── model_v2.py          # v2 (TAISLMv2: Plain 2L-FFN + Pre-Norm varsayılan, HNetStage, ChunkRouter, CMTP, Streaming)
 │   ├── jax_slm.py           # Sıfır Flax/Optax/Torch bağımlılıklı saf JAX/XLA v1.1 & v2 + Streaming Cache (jax.lax.cond)
@@ -106,13 +106,26 @@ python3 -m tai_slm.ckpt_convert --in model.npz --out model.pt
 | **TAI-SLM v2 + CMTP** *(`w=0.20`)* | `5.56M` | `0.6665` / `0.96` / `1.95` | `40/40` vs Base (`t=-17.93`), `LoopDiff=0.303`, `73.3k B/s`, `1598 MB` VRAM |
 | **TAI-SLM v2 Slim** *(`1×ShortConv + Tam-dX MoE`, `3→2`)* | `5.23M` | `0.6629` / `0.96` / `1.94` | `33/40` vs CMTP (`t=-5.70`), `79.9k B/s`, `1505 MB` VRAM |
 | **A/B: Plain 2L-FFN** *(`Post-Norm` var)* | `5.23M` | **`0.6437`** / **`0.93`** / **`1.90`** | `40/40` vs Slim (`t=-29.67`), `86.0k B/s`, `1349 MB` VRAM (`FP4 QAD=0.6420`) |
-| **TAI-SLM v2 (Varsayılan — Plain 2L-FFN + Saf Pre-Norm)** | **`5.22M`** | **`0.6449`** / **`0.93`** / **`1.91`** | **`40/40`** vs Slim (`t=-30.83`), **`104.2k B/s` (`+30.4%`)**, **`1229 MB` VRAM (`-276 MB`)**, GPU `227.4 B/s` |
-| **4-Bit NVFP4 QAD** *(v2 Varsayılan BF16 → FP4, `250` adım, `69.0s`)* | `5.22M` *(~`2.49 MB` FP4)* | **`0.6434`** / **`0.93`** / **`1.90`** | **`40/40`** vs Slim BF16 (`t=-31.81`), Düz PTQ (`0.6612`) üstünde **`%109.5`** geri kazanım |
+| **TAI-SLM v2 (Varsayılan — Plain 2L-FFN + Saf Pre-Norm)** | **`5.22M`** | **`0.6449`** / **`0.93`** / **`1.91`** | **`40/40`** vs Slim (`t=-30.83`), **`163.4k B/s`** *(öncesi `104.2k`, `+56.8%`)*, **`819 MB` VRAM** *(öncesi `1229 MB`, `-33.4%`)* |
+| **4-Bit NVFP4 QAD** *(v2 Varsayılan BF16 → FP4, `250` adım, **`33.2s`**)* | `5.22M` *(~`2.49 MB` FP4)* | **`0.6434`** / **`0.93`** / **`1.90`** | CUDA Graph + Chunked KL-CE: **`2.08x`** daha hızlı *(öncesi `69.0s`)*, **`908 MB` VRAM** *(öncesi `1210 MB`)* |
 
-### 2. Event-Driven Streaming Cache Hızı (`use_cache=False` vs `use_cache=True`)
+### 2. Event-Driven Streaming Cache Hızı (`use_cache=False` vs `use_cache=True` + 3-Aşamalı CUDA Graph)
 | Platform / Senaryo | Recompute (`False`) | **StreamCache (`True`)** | Hızlanma | Global Skip (`b_t=0`) |
 | --- | ---: | ---: | ---: | :---: |
-| **GPU RTX 3050** (`37B + 512B`, BF16) | `69.4 B/s` (`7.38s`) | **`190.0 B/s`** (`2.69s`) | **`2.7x`** | `%75.7` |
-| **GPU RTX 3050** (`2048B + 512B`, BF16) | `74.5 B/s` (`6.88s`) | **`207.3 B/s`** (`2.47s`) | **`2.8x`** | `%81.8` *(Cache: `3.09 MB`)* |
-| **CPU** (`512B + 128B`, PyTorch FP32) | `18.7 B/s` (`6.84s`) | **`333.1 B/s`** (`0.38s`) | **`17.8x`** | `%78.0` |
-| **JAX CPU XLA** (`generate_jax` v2, FP32) | `1.0 B/s` (`16.06s/16B`) | **`50.2 B/s`** (`0.96s/48B`) | **`50.4x`** | *Tek `@jax.jit` recompile=0* |
+| **GPU RTX 3050** (`37B + 512B`, BF16 CUDA Graph) | `50.5 B/s` (`10.14s`) | **`1,298.1 B/s`** (`0.39s`) | **`25.7x`** | `%75.7` |
+| **GPU RTX 3050** (`2048B + 512B`, BF16 CUDA Graph) | `88.9 B/s` (`5.76s`) | **`1,457.7 B/s`** (`0.35s`) | **`16.4x`** | `%78.7` *(Cache: `3.86 MB`)* |
+| **GPU RTX 3050** (`2048B + 512B`, **FP4-Baked** CUDA Graph) | — | **`1,475.0 B/s`** (`0.35s`) | **`62.8x`** *(vs `23.5 B/s`)* | `%79.6` |
+| **CPU** (`512B + 128B`, PyTorch FP32) | `18.4 B/s` (`6.97s`) | **`329.6 B/s`** (`0.39s`) | **`17.9x`** | `%78.0` |
+| **JAX CPU XLA** (`generate_jax` v2, FP32) | `1.1 B/s` | **`55.2 B/s`** | **`48.7x`** | *Tek `@jax.jit` recompile=0* |
+
+### 3. RTX 3050 (4 GB VRAM) Bağlam & Batch Ölçekleme (`train_pretrain` v2 BF16)
+| Konfigürasyon (`B × L`) | Öncesi Peak VRAM | **Sonrası Peak VRAM** | Kazanım |
+| --- | ---: | ---: | :---: |
+| `B= 4, L= 4096` (`16K B/step`) | `1,188.7 MB` *(CG: `1229 MB`)* | **`867.9 MB`** *(CG: **`819 MB`**)* | **`-33.4%`** |
+| `B= 8, L= 4096` (`32K B/step`) | `2,352.9 MB` | **`1,440.6 MB`** | **`-38.8%`** |
+| `B=12, L= 4096` (`48K B/step`) | `3,514.1 MB` | **`2,018.0 MB`** | **`-42.6%`** |
+| `B=16, L= 4096` (`64K B/step`) | OOM (`>4 GB`) | **`2,587.3 MB`** | **Sığdı** |
+| `B= 4, L= 8192` (`32K B/step`) | `2,387.0 MB` | **`1,329.2 MB`** | **`-44.3%`** |
+| `B= 8, L= 8192` (`64K B/step`) | OOM (`>4 GB`) | **`2,512.7 MB`** | **Sığdı** |
+| `B= 2, L=16384` (`32K B/step`) | `2,524.1 MB` | **`1,392.2 MB`** | **`-44.8%`** |
+| `B= 4, L=16384` (`64K B/step`) | OOM (`>4 GB`) | **`2,574.5 MB`** | **Sığdı** |

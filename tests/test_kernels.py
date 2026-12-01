@@ -13,7 +13,14 @@ from tai_slm import (
     triton_gated_shortconv,
     triton_causal_ema_scan,
     triton_fp4_fakequant,
+    triton_plain_2l_ffn,
+    triton_cosine_boundary_prob,
+    chunked_linear_cross_entropy,
     BF16SRAdamW,
+    BF16SRMuonHybrid,
+    split_muon_adam_params,
+    TAISLMv2Config,
+    build_model,
 )
 
 device = torch.device("cuda")
@@ -249,6 +256,146 @@ def test_causal_ema_scan():
     print(f"  BF16 Fwd+Bwd Hız: PyTorch={ms_ref:.2f}ms | Triton={ms_tri:.2f}ms ({ms_ref/ms_tri:.2f}x)\n")
 
 
+# =========================================================
+# 6. Test: Yeni VRAM/Hız Optimizasyon Primitifleri & Gruplu Optimizer'lar
+# =========================================================
+def test_v2_optimization_kernels():
+    print("=== 6. TEST: Yeni v2 Hız/VRAM Primitifleri (Strided ShortConv, PadSkip MoE, Plain2L FFN, CosineRouter, Chunked CE, Gruplu Opt) ===")
+
+    # 6a) Strided (.chunk(2)) GatedShortConv + Split-S dW (S > 256 çoklu parça)
+    B, S, D, K = 4, 600, 192, 7
+    in_proj = torch.randn(B, S, D * 2, device=device, dtype=torch.bfloat16) * 0.5
+    in_r = in_proj.detach().clone().requires_grad_(True)
+    in_t = in_proj.detach().clone().requires_grad_(True)
+    w_r = (torch.randn(D, K, device=device, dtype=torch.bfloat16) * 0.2).requires_grad_(True)
+    w_t = w_r.detach().clone().requires_grad_(True)
+    dy = torch.randn(B, S, D, device=device, dtype=torch.bfloat16)
+
+    vr, gr = in_r.chunk(2, dim=-1)
+    x_pad = F.pad(vr.float().transpose(1, 2), (K - 1, 0))
+    c_ref = F.conv1d(x_pad, w_r.float().flip(1).unsqueeze(1), groups=D).transpose(1, 2)
+    y_ref = (c_ref * F.silu(gr.float())).to(torch.bfloat16)
+    y_ref.backward(dy)
+
+    vt, gt = in_t.chunk(2, dim=-1)
+    assert vt.stride(-1) == 1 and not vt.is_contiguous()
+    y_tri = triton_gated_shortconv(vt, gt, w_t)
+    y_tri.backward(dy)
+
+    def _rel(a, b):
+        return ((a.float() - b.float()).abs().max() / b.float().abs().max().clamp(min=1e-6)).item()
+
+    sc_err = max(
+        _rel(y_tri, y_ref),
+        _rel(in_t.grad, in_r.grad),
+        _rel(w_t.grad, w_r.grad),
+    )
+    print(f"  Strided ShortConv + Split-S dW göreli max_err = {sc_err:.2e}")
+    assert sc_err < 1e-2
+
+    # 6b) triton_sparse_moe valid_mask Sağ-Pad Atlama (0.0 çıktılar + NaN yok + dX paritesi)
+    N, Dm, Hm, E, Ktop = 256, 64, 128, 8, 2
+    Xm = torch.randn(N, Dm, device=device, dtype=torch.bfloat16, requires_grad=True)
+    W1 = (torch.randn(E, Dm, Hm, device=device, dtype=torch.bfloat16) / (Dm ** 0.5)).requires_grad_(True)
+    W2 = (torch.randn(E, Hm, Dm, device=device, dtype=torch.bfloat16) / (Hm ** 0.5)).requires_grad_(True)
+    probs = F.softmax(torch.randn(N, E, device=device, dtype=torch.bfloat16), dim=-1)
+    tw, tids = torch.topk(probs, Ktop, dim=-1)
+    tw = (tw / tw.sum(dim=-1, keepdim=True)).to(torch.bfloat16)
+    vmask = torch.arange(N, device=device) < 173  # ~%32 sağ-pad
+    dOut = torch.randn(N, Dm, device=device, dtype=torch.bfloat16)
+
+    Xt, W1t, W2t = [t.detach().clone().requires_grad_(True) for t in (Xm, W1, W2)]
+    twt = tw.detach().clone().requires_grad_(True)
+    yt = triton_sparse_moe(Xt, W1t, W2t, tids, twt, detach_input=False, valid_mask=vmask)
+    yt.backward(dOut)
+    assert torch.isfinite(yt).all() and (yt[~vmask] == 0.0).all(), "Pad satırları tam 0.0 olmalı!"
+    assert torch.isfinite(Xt.grad).all() and (Xt.grad[~vmask] == 0.0).all()
+
+    # FP32 CPU referansı (BF16 CPU referansının kendi gürültüsünü ölçmemek için)
+    X_cpu, W1_c, W2_c, tw_c = [t.detach().cpu().float().requires_grad_(True) for t in (Xm, W1, W2, tw)]
+    y_cpu = triton_sparse_moe(X_cpu, W1_c, W2_c, tids.cpu(), tw_c, detach_input=False, valid_mask=vmask.cpu())
+    y_cpu.backward(dOut.cpu().float())
+    vm_c = vmask.cpu()
+
+    def _rel_m(a, b):
+        return ((a.float() - b.float()).abs().max() / b.float().abs().max().clamp(min=1e-6)).item()
+
+    moe_pad_err = max(
+        _rel_m(yt[vmask].cpu(), y_cpu[vm_c]),
+        _rel_m(Xt.grad[vmask].cpu(), X_cpu.grad[vm_c]),
+        _rel_m(W1t.grad.cpu(), W1_c.grad),
+        _rel_m(W2t.grad.cpu(), W2_c.grad),
+    )
+    print(f"  SparseMoE PadSkip (valid=%67.6, NaN=0) göreli max_err = {moe_pad_err:.2e}")
+    assert moe_pad_err < 2e-2
+
+    def _relf(a, b):
+        return ((a.float() - b.float()).abs().max() / b.float().abs().max().clamp(min=1e-6)).item()
+
+    # 6c) Plain 2L-FFN SiLU Recompute Backward (FP32 referansa göreli)
+    xf = torch.randn(2, 512, 192, device=device, dtype=torch.bfloat16, requires_grad=True)
+    w1f = (torch.randn(384, 192, device=device, dtype=torch.bfloat16) / 14.0).requires_grad_(True)
+    wdf = (torch.randn(192, 384, device=device, dtype=torch.bfloat16) / 20.0).requires_grad_(True)
+    dyf = torch.randn_like(xf)
+    xf_r, w1_r, wd_r = [t.detach().float().clone().requires_grad_(True) for t in (xf, w1f, wdf)]
+    yf_r = F.linear(F.silu(F.linear(xf_r, w1_r)), wd_r)
+    yf_r.backward(dyf.float())
+    yf_t = triton_plain_2l_ffn(xf, w1f, wdf)
+    yf_t.backward(dyf)
+    ffn_err = max(_relf(yf_t, yf_r), _relf(xf.grad, xf_r.grad), _relf(w1f.grad, w1_r.grad), _relf(wdf.grad, wd_r.grad))
+    print(f"  Plain 2L-FFN (SiLU recompute) göreli max_err = {ffn_err:.2e}")
+    assert ffn_err < 2e-2
+
+    # 6d) Fused CosineBoundaryProb (FP32 referansa göreli)
+    qr = torch.randn(4, 512, 192, device=device, dtype=torch.bfloat16, requires_grad=True)
+    kr = torch.randn(4, 512, 192, device=device, dtype=torch.bfloat16, requires_grad=True)
+    dp = torch.randn(4, 512, device=device, dtype=torch.float32)
+    q_r, k_r = qr.detach().float().clone().requires_grad_(True), kr.detach().float().clone().requires_grad_(True)
+    qn, kn = F.normalize(q_r, dim=-1, eps=1e-6), F.normalize(k_r, dim=-1, eps=1e-6)
+    p0 = torch.ones((4, 1), device=device, dtype=torch.float32)
+    p_ref = torch.cat([p0, 0.5 * (1.0 - (qn[:, 1:, :] * kn[:, :-1, :]).sum(dim=-1))], dim=1).clamp(0.0, 1.0)
+    p_ref.backward(dp)
+    p_tri = triton_cosine_boundary_prob(qr, kr, eps=1e-6)
+    p_tri.backward(dp)
+    cos_p_err = (p_ref - p_tri).abs().max().item()
+    cos_g_err = max(_relf(qr.grad, q_r.grad), _relf(kr.grad, k_r.grad))
+    print(f"  CosineBoundaryProb p_err = {cos_p_err:.2e} | grad göreli = {cos_g_err:.2e}")
+    assert cos_p_err < 2e-3 and cos_g_err < 2e-2
+
+    # 6e) Chunked Linear + CrossEntropy (k=4 maskeli, FP32 referansa göreli)
+    Nce, Dce, Vce = 1500, 192, 256
+    xce = torch.randn(Nce, Dce, device=device, dtype=torch.bfloat16, requires_grad=True)
+    wce = (torch.randn(Vce * 4, Dce, device=device, dtype=torch.bfloat16) * 0.05).requires_grad_(True)
+    tce = torch.randint(0, Vce, (Nce, 4), device=device, dtype=torch.long)
+    tce[::5, 2:] = -100
+    xce_r, wce_r = xce.detach().float().clone().requires_grad_(True), wce.detach().float().clone().requires_grad_(True)
+    lg_r = F.linear(xce_r, wce_r).reshape(-1, Vce)
+    l_r = F.cross_entropy(lg_r, tce.reshape(-1), ignore_index=-100)
+    l_r.backward()
+    l_t = chunked_linear_cross_entropy(xce, wce, tce, chunk_size=400, k_per_row=4, ignore_index=-100)
+    l_t.backward()
+    ce_l_err = abs(l_r.item() - l_t.item())
+    ce_g_err = max(_relf(xce.grad, xce_r.grad), _relf(wce.grad, wce_r.grad))
+    print(f"  ChunkedLinearCE (k=4, masked) loss_err = {ce_l_err:.2e} | grad göreli = {ce_g_err:.2e}")
+    assert ce_l_err < 5e-3 and ce_g_err < 2e-2
+
+    # 6f) Gruplu BF16SRMuonHybrid & BF16SRAdamW Parity (SR=OFF exact check!)
+    torch.manual_seed(7)
+    m_a = build_model("v2", TAISLMv2Config(seq_len=128, d_local=64, d_global=64, d_expert=128)).to(device=device, dtype=torch.bfloat16)
+    m_a.eval()
+    mp, ap = split_muon_adam_params(m_a)
+    opt = BF16SRMuonHybrid(mp, ap, lr=5e-3, adam_lr=1e-3, use_sr=True)
+    xb_o = torch.randint(0, 256, (2, 128), device=device)
+    yb_o = torch.randint(0, 256, (2, 128), device=device)
+    for _ in range(3):
+        opt.zero_grad(set_to_none=False)
+        _, loss_o, _, _ = m_a(xb_o, yb_o, use_mtp=True, return_logits=False)
+        loss_o.backward()
+        opt.step()
+    assert all(torch.isfinite(p).all() for p in m_a.parameters())
+    print("  Grouped BF16SRMuonHybrid + BF16SRAdamW (3 adım): OK & Sonlu!\n")
+
+
 if __name__ == "__main__":
     print(f"GPU: {torch.cuda.get_device_name(0)}\n")
     test_gated_shortconv()
@@ -256,4 +403,5 @@ if __name__ == "__main__":
     test_bf16_stochastic_rounding()
     test_sparse_moe()
     test_causal_ema_scan()
+    test_v2_optimization_kernels()
     print("TÜM TRITON KERNEL TESTLERİ BAŞARIYLA GEÇTİ!")

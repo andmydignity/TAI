@@ -7,12 +7,20 @@ TAI-SLM Birleşik Eğitim Motoru (PyTorch/Triton & Saf JAX/XLA).
 import os
 import time
 import math
-import queue
-import threading
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Optional
 import numpy as np
+
+from .data import (
+    ByteSource,
+    MemmapByteSource,
+    open_memmap_splits,
+    TorchBatchFeeder,
+    JaxBatchFeeder,
+    sample_torch_batch,
+    sample_jax_batch,
+)
 
 
 @dataclass
@@ -111,22 +119,39 @@ def _compute_lr_scale(
     return lr_scale
 
 
+def _resolve_sources(
+    tcfg: TrainConfig,
+    train_source: Optional[ByteSource],
+    val_source: Optional[ByteSource],
+):
+    if train_source is not None and val_source is not None:
+        return train_source, val_source, f"{type(train_source).__name__} / {type(val_source).__name__}"
+    if train_source is not None:
+        return train_source, train_source, f"{type(train_source).__name__}"
+    tr_src, va_src = open_memmap_splits(tcfg.data, val_fraction=0.01, seed=tcfg.seed)
+    desc = f"{os.path.basename(tcfg.data)} ({len(tr_src)/1e9:.2f} GB train / {len(va_src)/1e6:.1f} MB val, memmap)"
+    return tr_src, (val_source if val_source is not None else va_src), desc
+
+
 # =========================================================
 # PyTorch / Triton Backend
 # =========================================================
-def train_torch(tcfg: TrainConfig) -> dict:
+def train_torch(
+    tcfg: TrainConfig,
+    train_source: Optional[ByteSource] = None,
+    val_source: Optional[ByteSource] = None,
+) -> dict:
     import torch
     from .model import TAISLMConfig
     from .model_v2 import TAISLMv2Config
     from . import build_model
     from .kernels import BF16SRMuonHybrid, split_muon_adam_params
-    from .data import load_memmap_bytes, get_batch, AsyncMemmapPrefetcher
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(tcfg.seed)
     np.random.seed(tcfg.seed)
 
-    train_mm, val_mm = load_memmap_bytes(tcfg.data, val_fraction=0.01)
+    tr_src, va_src, data_desc = _resolve_sources(tcfg, train_source, val_source)
     seq_len = tcfg.seq_len
     batch_size = tcfg.batch_size
     grad_accum = max(1, int(tcfg.grad_accum))
@@ -180,7 +205,7 @@ def train_torch(tcfg: TrainConfig) -> dict:
     n_adam = sum(p.numel() for p in adam_params)
 
     print(f"Backend      : PyTorch/Triton ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'})")
-    print(f"Veri Seti    : {os.path.basename(tcfg.data)} ({len(train_mm)/1e9:.2f} GB train / {len(val_mm)/1e6:.1f} MB val, memmap)")
+    print(f"Veri Kaynağı : {data_desc}")
     if is_v2:
         caps = [st.m_cap for st in model.stages]
         cmtp_hdr = (
@@ -211,7 +236,7 @@ def train_torch(tcfg: TrainConfig) -> dict:
         model.eval()
         losses, loop_diffs = [], []
         for _ in range(eval_iters):
-            xb_e, yb_e = get_batch(val_mm, batch_size, seq_len, device=device)
+            xb_e, yb_e = sample_torch_batch(va_src, batch_size, seq_len, device=device)
             if is_v2:
                 _, _, ml, lp = model(xb_e, yb_e, use_mtp=False, return_loop_probs=True, return_logits=False)
             else:
@@ -282,7 +307,7 @@ def train_torch(tcfg: TrainConfig) -> dict:
     interval_active = False
     interval_t0 = 0.0
 
-    prefetcher = AsyncMemmapPrefetcher(train_mm, batch_size, seq_len, device)
+    prefetcher = TorchBatchFeeder(tr_src, batch_size, seq_len, device=device)
     try:
         for step in range(1, max_steps + 1):
             alpha = _compute_alpha(step, max_steps, is_v2, getattr(cfg, "use_foldable_ffn", True))
@@ -303,7 +328,7 @@ def train_torch(tcfg: TrainConfig) -> dict:
 
                 model.set_fold_anneal(0.0)
                 model.eval()
-                xb_chk, _ = get_batch(val_mm, min(8, batch_size), seq_len, device=device)
+                xb_chk, _ = sample_torch_batch(va_src, min(8, batch_size), seq_len, device=device)
                 with torch.no_grad():
                     logits_before, _, _, _ = model(xb_chk, targets=None, use_mtp=False)
                 model.fold_all()
@@ -457,7 +482,7 @@ def train_torch(tcfg: TrainConfig) -> dict:
 
     if not is_folded:
         model.eval()
-        xb_chk, _ = get_batch(val_mm, min(8, batch_size), seq_len, device=device)
+        xb_chk, _ = sample_torch_batch(va_src, min(8, batch_size), seq_len, device=device)
         with torch.no_grad():
             logits_before, _, _, _ = model(xb_chk, targets=None, use_mtp=False)
         model.fold_all()
@@ -510,61 +535,11 @@ def train_torch(tcfg: TrainConfig) -> dict:
 # =========================================================
 # Saf JAX / XLA Backend (TPU v6e / GPU / CPU)
 # =========================================================
-def _load_memmap_bytes_np(path: str, val_fraction: float = 0.01):
-    mm = np.memmap(path, dtype=np.uint8, mode="r")
-    split = int(len(mm) * (1.0 - val_fraction))
-    return mm[:split], mm[split:]
-
-
-def _get_batch_np(data_mm: np.ndarray, batch_size: int, seq_len: int, rng: np.random.Generator):
-    max_ix = len(data_mm) - seq_len - 1
-    ix = rng.integers(0, max_ix, size=batch_size, dtype=np.int64)
-    offsets = np.arange(seq_len + 1, dtype=np.int64)[None, :]
-    buf = data_mm[ix[:, None] + offsets].astype(np.int32)
-    return buf[:, :-1], buf[:, 1:]
-
-
-class _AsyncNumpyPrefetcher:
-    def __init__(self, jax_mod, data_mm: np.ndarray, batch_size: int, seq_len: int, grad_accum: int = 1, seed: int = 42, prefetch_count: int = 3):
-        self._jax = jax_mod
-        self.data_mm = data_mm
-        self.batch_size = batch_size
-        self.seq_len = seq_len
-        self.grad_accum = max(1, int(grad_accum))
-        self.rng = np.random.default_rng(seed)
-        self.q = queue.Queue(maxsize=prefetch_count)
-        self._stop = False
-        self._thread = threading.Thread(target=self._worker, daemon=True)
-        self._thread.start()
-
-    def _worker(self):
-        while not self._stop:
-            x_np, y_np = _get_batch_np(self.data_mm, self.batch_size * self.grad_accum, self.seq_len, self.rng)
-            if self.grad_accum > 1:
-                x_np = x_np.reshape(self.grad_accum, self.batch_size, self.seq_len)
-                y_np = y_np.reshape(self.grad_accum, self.batch_size, self.seq_len)
-            item = (self._jax.device_put(x_np), self._jax.device_put(y_np))
-            while not self._stop:
-                try:
-                    self.q.put(item, timeout=0.05)
-                    break
-                except queue.Full:
-                    continue
-
-    def next(self):
-        return self.q.get()
-
-    def close(self):
-        self._stop = True
-        while not self.q.empty():
-            try:
-                self.q.get_nowait()
-            except queue.Empty:
-                break
-        self._thread.join(timeout=1.0)
-
-
-def train_jax(tcfg: TrainConfig) -> dict:
+def train_jax(
+    tcfg: TrainConfig,
+    train_source: Optional[ByteSource] = None,
+    val_source: Optional[ByteSource] = None,
+) -> dict:
     import jax
     import jax.numpy as jnp
     from .jax_slm import (
@@ -604,8 +579,7 @@ def train_jax(tcfg: TrainConfig) -> dict:
         return sum(int(x.size) * np.dtype(x.dtype).itemsize for x in jax.tree_util.tree_leaves(p_tree)) / (1024 ** 2)
 
     is_v2 = tcfg.model == "v2"
-    train_mm, val_mm = _load_memmap_bytes_np(tcfg.data, val_fraction=0.01)
-    val_rng = np.random.default_rng(tcfg.seed + 81)
+    tr_src, va_src, data_desc = _resolve_sources(tcfg, train_source, val_source)
 
     max_steps = tcfg.steps
     batch_size = tcfg.batch_size
@@ -658,7 +632,7 @@ def train_jax(tcfg: TrainConfig) -> dict:
 
     devs = jax.devices()
     print(f"Backend      : JAX/XLA ({devs[0]}, {devs[0].platform.upper()}, adet={len(devs)})")
-    print(f"Veri Seti    : {os.path.basename(tcfg.data)} ({len(train_mm)/1e9:.2f} GB train / {len(val_mm)/1e6:.1f} MB val, memmap)")
+    print(f"Veri Kaynağı : {data_desc}")
     if is_v2:
         caps, cl = [], seq_len
         for r in cfg.target_ratios:
@@ -741,8 +715,8 @@ def train_jax(tcfg: TrainConfig) -> dict:
         losses, ldiffs = [], []
         alpha_arr = jnp.asarray(cur_alpha, dtype=jnp.float32)
         for _ in range(eval_iters):
-            x_np, y_np = _get_batch_np(val_mm, min(batch_size, max(1, (len(val_mm) - seq_len - 2))), seq_len, val_rng)
-            ml, lp = jit_eval_step(p, s, jnp.asarray(x_np), jnp.asarray(y_np), alpha_arr)
+            xb_e, yb_e = sample_jax_batch(va_src, batch_size, seq_len)
+            ml, lp = jit_eval_step(p, s, xb_e, yb_e, alpha_arr)
             losses.append(float(ml))
             if len(lp) >= 2:
                 ldiffs.append(float(jnp.sum(jnp.abs(lp[0] - lp[1])) / 2.0))
@@ -764,7 +738,7 @@ def train_jax(tcfg: TrainConfig) -> dict:
     interval_active = False
     interval_t0 = 0.0
 
-    prefetcher = _AsyncNumpyPrefetcher(jax, train_mm, batch_size, seq_len, grad_accum=grad_accum, seed=tcfg.seed)
+    prefetcher = JaxBatchFeeder(tr_src, batch_size, seq_len, grad_accum=grad_accum)
     try:
         for step in range(1, max_steps + 1):
             alpha = _compute_alpha(step, max_steps, is_v2, getattr(cfg, "use_foldable_ffn", True))
@@ -775,8 +749,7 @@ def train_jax(tcfg: TrainConfig) -> dict:
                     train_time += time.perf_counter() - interval_t0
                     interval_active = False
 
-                x_chk_np, _ = _get_batch_np(val_mm, min(4, batch_size), seq_len, val_rng)
-                x_chk = jnp.asarray(x_chk_np)
+                x_chk, _ = sample_jax_batch(va_src, min(4, batch_size), seq_len)
                 zero_a = jnp.asarray(0.0, dtype=jnp.float32)
                 log_before = jit_logits(params, state, x_chk, zero_a)
                 params, opt_state = fold_params_and_opt(params, opt_state)
@@ -883,9 +856,13 @@ def train_jax(tcfg: TrainConfig) -> dict:
     return {"val_loss": val_loss, "val_bpb": val_bpb, "val_ppl": val_ppl, "bps": steady_bps, "ckpt": ckpt_path}
 
 
-def train(cfg: TrainConfig) -> dict:
+def train(
+    cfg: TrainConfig,
+    train_source: Optional[ByteSource] = None,
+    val_source: Optional[ByteSource] = None,
+) -> dict:
     """Backend'i otomatik (veya açık) seçip ilgili eğitim döngüsünü çalıştırır."""
     backend = resolve_backend(cfg.backend)
     if backend == "jax":
-        return train_jax(cfg)
-    return train_torch(cfg)
+        return train_jax(cfg, train_source=train_source, val_source=val_source)
+    return train_torch(cfg, train_source=train_source, val_source=val_source)

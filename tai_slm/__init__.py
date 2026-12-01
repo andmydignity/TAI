@@ -1,6 +1,39 @@
 __version__ = "0.2.0"
 
+from .data import (
+    ByteSource,
+    MemmapByteSource,
+    StreamByteSource,
+    TextFileByteSource,
+    open_memmap_splits,
+    TorchBatchFeeder,
+    JaxBatchFeeder,
+    sample_torch_batch,
+    sample_jax_batch,
+    load_memmap_bytes,
+    get_batch,
+    AsyncMemmapPrefetcher,
+)
 from .trainer import TrainConfig, train, resolve_backend
+
+_CORE_EXPORTS = [
+    "__version__",
+    "ByteSource",
+    "MemmapByteSource",
+    "StreamByteSource",
+    "TextFileByteSource",
+    "open_memmap_splits",
+    "TorchBatchFeeder",
+    "JaxBatchFeeder",
+    "sample_torch_batch",
+    "sample_jax_batch",
+    "load_memmap_bytes",
+    "get_batch",
+    "AsyncMemmapPrefetcher",
+    "TrainConfig",
+    "train",
+    "resolve_backend",
+]
 
 try:
     from .model import (
@@ -34,11 +67,6 @@ try:
         BF16SRMuonHybrid,
         split_muon_adam_params,
     )
-    from .data import (
-        load_memmap_bytes,
-        get_batch,
-        AsyncMemmapPrefetcher,
-    )
 
     def build_model(version: str = "v1", config=None, **kwargs):
         """Birleşik model fabrikası: version='v1' (16B BLT) veya 'v2' (H-Net Dynamic Chunking)."""
@@ -49,11 +77,7 @@ try:
             return TAISLMv2(config=config, **kwargs)
         raise ValueError(f"Desteklenmeyen model sürümü: {version!r} ('v1' veya 'v2' olmalı)")
 
-    __all__ = [
-        "__version__",
-        "TrainConfig",
-        "train",
-        "resolve_backend",
+    __all__ = _CORE_EXPORTS + [
         "build_model",
         "TAISLM",
         "TAISLMConfig",
@@ -80,10 +104,7 @@ try:
         "BF16SRAdamW",
         "BF16SRMuonHybrid",
         "split_muon_adam_params",
-        "load_memmap_bytes",
-        "get_batch",
-        "AsyncMemmapPrefetcher",
     ]
 except ImportError:
-    # Saf JAX/TPU ortamlarında (torch/triton kurulu değilken) tai_slm.jax_slm ve tai_slm.trainer doğrudan içe aktarılabilir.
-    __all__ = ["__version__", "TrainConfig", "train", "resolve_backend"]
+    # Saf JAX/TPU ortamlarında (torch/triton kurulu değilken) tai_slm.jax_slm, tai_slm.data ve tai_slm.trainer doğrudan içe aktarılabilir.
+    __all__ = list(_CORE_EXPORTS)

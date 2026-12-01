@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tai-slm"
+version = "0.2.0"
+description = "Tokenizer-free byte-level SLM proto-library (H-Net Dynamic Chunking + Looped Sparse MoE + NVFP4 QAD + PyTorch/Triton & pure JAX/XLA)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+torch = ["torch>=2.4", "triton>=3.0"]
+jax = ["jax>=0.4.30"]
+
+[tool.setuptools.packages.find]
+include = ["tai_slm*"]

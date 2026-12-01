@@ -11,19 +11,21 @@ Tokenizer'sız (ham UTF-8 byte akışı, `vocab=256`), az parametreyle yüksek v
 
 ```text
 TAI/
-├── tai_slm/                 # Doğrudan kopyalanabilir bağımsız proto-library paketi
-│   ├── __init__.py          # Birleşik fabrika build_model("v1"|"v2") & opsiyonel Torch guard
+├── pyproject.toml           # PEP 621 paket tanımı (opsiyonel [torch] / [jax] ekstraları; pip install -e .)
+├── tai_slm/                 # Doğrudan kopyalanabilir veya kurulabilir bağımsız proto-library paketi
+│   ├── __init__.py          # Birleşik fabrika build_model("v1"|"v2"), TrainConfig, train(), ByteSource & opsiyonel Torch guard
 │   ├── kernels.py           # Autotuned Triton (Sparse MoE PadSkip, Strided ShortConv, Causal EMA, Plain 2L-FFN, CosineBoundary, ChunkedLinearCE, FP4 E2M1, Grouped BF16-SR Muon/AdamW) + CPU fallback
 │   ├── model.py             # v1.1 (TAISLM) ve ortak bloklar (FoldableFFN, HeadWiseGatedAttention, HierarchicalLoopedMoE)
 │   ├── model_v2.py          # v2 (TAISLMv2: Plain 2L-FFN + Pre-Norm varsayılan, HNetStage, ChunkRouter, CMTP, Streaming)
 │   ├── jax_slm.py           # Sıfır Flax/Optax/Torch bağımlılıklı saf JAX/XLA v1.1 & v2 + Streaming Cache (jax.lax.cond)
 │   ├── ckpt_convert.py      # Kayıpsız çift yönlü JAX (.npz uint16-BF16) <-> PyTorch (.pt strict=True) çevirici
-│   ├── trainer.py           # Birleşik PyTorch/Triton & Saf JAX/XLA eğitim motoru (TrainConfig + train(), --grad-accum)
-│   └── data.py              # Sıfır-RAM np.memmap yükleyici & pinned AsyncMemmapPrefetcher
+│   ├── data.py              # Ayrıştırılmış ByteSource (Memmap/Stream/TextFile) & lazy TorchBatchFeeder / JaxBatchFeeder
+│   └── trainer.py           # Birleşik PyTorch/Triton & Saf JAX/XLA eğitim motoru (TrainConfig + train(), --grad-accum)
 ├── scripts/
 │   ├── train_pretrain.py    # Tek birleşik pretraining CLI (--backend auto|torch|jax --model v1|v2 --grad-accum)
 │   └── train_fp4_qad.py     # BF16 Öğretmen -> NVFP4 E2M1 (Block=16) Öğrenci KL QAD damıtma
 ├── tests/
+│   ├── test_data.py         # ByteSource (Memmap/Stream/TextFile), Torch/JAX BatchFeeder ve ayrıştırılmış eğitim testleri
 │   ├── test_kernels.py      # Triton kernel doğruluk, gradyan, BF16-SR ve hız testleri
 │   ├── test_streaming_v2.py # PyTorch v2 Streaming Cache (1-Stage/2-Stage FP32/BF16 parite + GPU/CPU hız)
 │   └── test_jax_parity.py   # JAX primitif, v1/v2 tam model, katlama, .npz<->.pt round-trip ve JAX streaming testleri
@@ -72,12 +74,27 @@ opt_state = init_muon_hybrid_state(params)
 out = generate_jax("v2", params, state, cfg, prompt_jnp, jax.random.PRNGKey(0), max_new_bytes=200)
 ```
 
+### Özel Akış / Veri Kaynağından Doğrudan Eğitim (Decoupled `ByteSource`)
+
+```python
+from tai_slm import StreamByteSource, TrainConfig, train
+
+# HuggingFace datasets streaming, JSONL, veritabanı veya herhangi bir Python generator'ı:
+def doc_stream():
+    for row in my_dataset_stream:
+        yield row["text"]
+
+src = StreamByteSource(doc_stream, eos_byte=0)
+train(TrainConfig(backend="auto", model="v2", seq_len=4096, batch_size=4, steps=1000), train_source=src, val_source=src)
+```
+
 ---
 
 ## Komutlar
 
 ```bash
 # Doğrulama test paketleri
+python3 tests/test_data.py
 python3 tests/test_kernels.py
 python3 tests/test_streaming_v2.py
 python3 tests/test_jax_parity.py

@@ -131,9 +131,9 @@ v2, v1.1'in ([SPEC.md](SPEC.md)) yalnızca sabit 16-byte yamalamasını ve verim
    - Gizli 2D ağırlıklar ve 3D MoE uzmanları (`~%92` parametre): **Muon** (`BF16` Gram Newton-Schulz, `5` iterasyon, `~6 B/param` toplam statik VRAM: ağırlık + grad + momentum).
    - Embedding, `lm_head`, `chunk_mtp_head`, `router`, `chunk_router`, `head_gate`, `conv_w`, `norm` ve 1D parametreler: **`BF16SRAdamW`**.
    - Tüm FP32 → BF16 güncellemelerinde bit-seviyesi **Stochastic Rounding (SR)** uygulanarak küçük gradyanların BF16 hassasiyetinde yutulması (*swamping*) önlenir.
-9. **4-Bit NVFP4 E2M1 Quantization-Aware Distillation (`train_fp4_qad.py`):**
-   - Donmuş BF16 öğretmen → NVFP4 E2M1 (`Block = 16`, STE) öğrenci arasında KL Divergence + CE damıtma.
-   - **FP4 Dışı Bırakılan Hassas Katmanlar (BF16/FP32 Kilitli):** `chunk_router` (`W_q, W_k`), `CausalEMA`, MoE `router` & `expert_bias`, `lm_head`, `chunk_mtp_head` ve `RMSNorm`.
+9. **4-Bit NVFP4 E2M1 Quantization-Aware Distillation (`train_fp4_qad.py --backend auto|torch|jax`):**
+   - Donmuş BF16 öğretmen → NVFP4 E2M1 (`Block = 16`, BF16 ölçek, STE) öğrenci arasında Chunked KL Divergence + CE damıtma (PyTorch/Triton + saf JAX/XLA) ve inference öncesi tek seferlik ağırlık pişirme (*eval weight baking*: `_get_weight` / `bake_fp4_params_jax`).
+   - **FP4 Dışı Bırakılan Hassas Katmanlar (BF16/FP32 Kilitli):** `byte_emb`, `step_emb`, `chunk_router` (`w_q, w_k`), `CausalEMA`, `expert_bias`, `lm_head`, `chunk_mtp_head`/`chunk_mtp_projs`, `conv_w` ve `RMSNorm`.
 
 ---
 
@@ -167,17 +167,18 @@ Triton'da birleşik `triton_causal_ema_scan` (adjoint backward ile), JAX'ta $O(\
 
 | Alan | PyTorch / Triton ([kernels.py](tai_slm/kernels.py), [model_v2.py](tai_slm/model_v2.py)) | Saf JAX / XLA ([jax_slm.py](tai_slm/jax_slm.py)) |
 | :--- | :--- | :--- |
-| **Sparse MoE** | Coalesced `dW` + **Right-Pad Trash Bucket `E`** (`valid_mask=False` → %0 FLOP) + **`triton_moe_step_single`** (`B=1,S=1` GEMV) | `jax.lax.ragged_dot` + **Right-Pad Trash Bucket `E`** (`%0` pad FLOP) |
-| **ShortConv (`k=7`)** | Zero-copy strided Fwd/Bwd + `SPLIT_S=256` paralel `dW` + **`triton_shortconv_step_inplace`** (ring kaydırma+conv+SiLU) | Tek çağrı `jax.lax.conv_general_dilated` |
-| **Plain 2L-FFN** | `triton_plain_2l_ffn` (SiLU backward recompute, `h1` saklanmaz) | `jax.checkpoint(..., dots_with_no_batch_dims_saveable)` (`grad_checkpoint` açıkken iç FFN çift-remat atlanır) |
-| **ChunkRouter** | `triton_cosine_boundary_prob` (birleşik FP32 kosinüs norm) + `torch.where` Zero-Sync compaction | FP32 vektörel kosinüs + ortak `build_rope_cache` |
-| **MoE Router** | Zero-Cat `[W_x, W_s]` ayrımı (`2*D` kopya yok) | Zero-Cat `[W_x, W_s]` ayrımı |
-| **CE & MTP Kayıpları** | `chunked_linear_cross_entropy` (`return_logits=False`, tam `(B,L,256)` yok) | `chunked_linear_ce_jax` (`jax.lax.scan` + `jax.checkpoint`) |
-| **Optimizer** | Multi-tensor pointer-array `BF16SRAdamW` + şekil-gruplu batched `BF16SRMuonHybrid` | Şekil-gruplu toplu `zeropower_via_newtonschulz5_jax` + bit-seviyesi SR |
+| **Sparse MoE** | Coalesced `dW` + **Right-Pad Trash Bucket `E`** (`valid_mask=False` → %0 FLOP) + **`triton_moe_step_single`** (`B=1,S=1` GEMV) | `jax.lax.ragged_dot` + **Right-Pad Trash Bucket `E`** (`%0` pad FLOP) + **`_moe_step_single_jax`** (`Zero-Cat` + yerel BF16 `einsum` → FP32 akümülatör) |
+| **ShortConv (`k=7`)** | Zero-copy strided Fwd/Bwd + `SPLIT_S=256` paralel `dW` + **`triton_shortconv_step_inplace`** (ring kaydırma+conv+SiLU) | Tek çağrı `jax.lax.conv_general_dilated` + `valid_len` sıfır-senkron halka dilimi |
+| **Plain 2L-FFN** | `triton_plain_2l_ffn` (SiLU backward recompute, `h1` saklanmaz) | `jax.checkpoint(..., dots_with_no_batch_dims_saveable)` (`grad_checkpoint` & inference'ta `use_ffn_remat=False`) |
+| **ChunkRouter** | `triton_cosine_boundary_prob` (birleşik FP32 kosinüs norm) + `torch.where` Zero-Sync compaction | FP32 vektörel kosinüs + saf XLA zero-sync prefill compaction + ortak `build_rope_cache` |
+| **MoE Router** | Zero-Cat `[W_x, W_s]` ayrımı (`2*D` kopya yok) | Zero-Cat `[W_x, W_s]` ayrımı (`jax_hierarchical_moe` & `_moe_step_single_jax`) |
+| **CE & MTP Kayıpları** | `chunked_linear_cross_entropy` (`return_logits=False`, tam `(B,L,256)` yok) | `chunked_linear_ce_jax` & `chunked_kl_ce_loss_jax` (`jax.lax.scan` + `jax.checkpoint`) |
+| **4-Bit NVFP4 E2M1 QAD** | `triton_fp4_fakequant` (`Block=16`, STE) + eval weight baking (`QADLinear`/`MoE`) | **`jax_fp4_e2m1_fakequant`** (`Block=16`, `custom_vjp` STE) + **`bake_fp4_params_jax`** + **`fp4_qad_train_step_jax`** (`AdamW+SR`) |
+| **Optimizer** | Multi-tensor pointer-array `BF16SRAdamW` + şekil-gruplu batched `BF16SRMuonHybrid` | Şekil-gruplu toplu `zeropower_via_newtonschulz5_jax` + `adamw_sr_step_jax` + bit-seviyesi SR |
 | **Eğitim Döngüsü** | Tek/Çift CUDA Graph (`--grad-accum` destekli `graph_micro` + `graph_opt`, `bias_lr_t` cooldown) | Tek `@jax.jit` (`--grad-accum` için `jax.lax.scan`, çok-çekirdekli `all_expert_loads` + `bias_lr` cooldown) |
 | **Activation Checkpointing** | Blok-seviyesi doğrudan `torch_ckpt(blk, ...)` (`use_reentrant=False`, lambda closure yok) | Modül-düzeyi `_jax_local_conv_block_ckpt` + `jax.checkpoint` (çift-remat yok) |
-| **GQA, QK-Norm & Attention** | **`triton_qkv_qk_norm_rope`** (BSHD Fwd+Bwd, `pos_offset` CG, `BLOCK_S=64`) + **`triton_head_gate_transpose`** + `SDPA`/`flex_attention(..., enable_gqa=True)` (`Attn 1.28–1.32×`, `SWA 1.72×`) | `jax.nn.dot_product_attention` sıfır-kopya GQA + Q/K `RMSNorm` + ortak `rope_cos/sin` |
-| **Streaming Inference** | **Kalıcı Sınırlı N-Aşamalı CUDA Graph (`_stream_cg_cache`, max 2)** + **Graf-İçi Örnekleme (in-graph sampling + Gumbel RNG)** + **sıfır-kopya decode** + Eval Weight Baking | Olay-güdümlü `jax.lax.cond` + **`jax.lax.fori_loop` bucketed decode (`_JAX_GEN_SCAN_CACHE`)** + sıkı `inner_cap` (recompile=0) |
+| **GQA, QK-Norm & Attention** | **`triton_qkv_qk_norm_rope`** (BSHD Fwd+Bwd, `pos_offset` CG, `BLOCK_S=64`) + **`triton_head_gate_transpose`** + `SDPA`/`flex_attention(..., enable_gqa=True)` (`Attn 1.28–1.32×`, `SWA 1.72×`) | `jax.nn.dot_product_attention` sıfır-kopya BSHD GQA + Q/K `RMSNorm` + ortak `rope_cos/sin` |
+| **Streaming Inference** | **Kalıcı Sınırlı N-Aşamalı CUDA Graph (`_stream_cg_cache`, max 2)** + **Graf-İçi Örnekleme (in-graph sampling + Gumbel RNG)** + **sıfır-kopya decode** + Eval Weight Baking | **Sıfır-Sync `@jax.jit` `prefill_v2_jax` (`_JAX_PREFILL_CACHE`)** + **`jax.lax.cond`** + **`jax.lax.fori_loop` bucketed decode (`_JAX_GEN_SCAN_CACHE`)** + `fp4_qad=True` weight baking |
 
 ---
 
@@ -191,9 +192,9 @@ Triton'da birleşik `triton_causal_ema_scan` (adjoint backward ile), JAX'ta $O(\
 * **Birleşik Eğitim Motoru ([tai_slm/trainer.py](tai_slm/trainer.py) & [scripts/train_pretrain.py](scripts/train_pretrain.py)):**
   - Tek API (`TrainConfig` + `train(cfg, train_source=..., val_source=...)`) ve tek CLI (`--backend auto|torch|jax --model v1|v2 --grad-accum N`, opsiyonel `--hf-dataset` & `--eos-bytes`).
 * **Çift Yönlü Checkpoint Çevirici ([tai_slm/ckpt_convert.py](tai_slm/ckpt_convert.py)):**
-  - JAX `.npz` (`uint16` ham BF16 bitleri) ↔ PyTorch `.pt` (`strict=True`, `w_diff = 0.0`).
+  - JAX `.npz` (`uint16` ham BF16 bitleri + `fp4_qad` meta) ↔ PyTorch `.pt` (`strict=True`, `w_diff = 0.0`).
 * **4-Bit QAD Damıtma ([scripts/train_fp4_qad.py](scripts/train_fp4_qad.py)):**
-  - CUDA Graph + chunked KL-CE destekli NVFP4 E2M1 damıtma.
+  - PyTorch/Triton (`CUDA Graph` + chunked KL-CE) ve Saf JAX/XLA (`--backend auto|torch|jax`) NVFP4 E2M1 damıtma.
 
 ---
 
@@ -209,7 +210,7 @@ Triton'da birleşik `triton_causal_ema_scan` (adjoint backward ile), JAX'ta $O(\
 | **FP4 QAD (`250` adım, `4096B` / `8192B`)** | `4096B`: **`33.2s`**, `908 MB` VRAM \| `8192B`: **`65.4s`**, `1,470 MB` VRAM (`~2.49 MB` 4-bit, `+0.0106 BPB` held-out fark) |
 | **GPU 3-Aşamalı CUDA Graph Streaming (`2048B + 512B`)** | **BF16: `2,667.3 B/s`** (`28.9×` vs recompute `92.3 B/s`; `37B+512B`: `1,877.1 B/s`) \| **FP4-Baked: `2,893.7 B/s`** (`64/64` greedy parite; öncesi `1,427.1 / 1,420.0 B/s`) |
 | **GPU 2-Stage N-Stage CUDA Graph Streaming (`512B + 512B`, GQA `8:2`, `2×Core/4×Glob`)** | **BF16: `1,326.4 B/s`** (`6.22×` vs Eager `213.4 B/s`, `26.5×` vs Recompute `50.0 B/s`; öncesi `838.3 B/s`) \| **FP4-CG: `1,353.5 B/s`** *(öncesi `942.1 B/s`)* \| **GQA KV Cache: `4.00×` küçük (`104.0 KB` vs `416.0 KB`)** |
-| **JAX CPU XLA `generate_jax` (FP32 `fori_loop`)** | `48B`: **`408.5 B/s`** (`362.1×` vs Recompute `1.1 B/s`) \| `64B (2B warmup)`: 1-Stage **`444.1 B/s`** (warm **`713.3 B/s`**, öncesi `76.9 B/s`), 2-Stage GQA **`340.0 B/s`** (warm **`344.8 B/s`**, öncesi `43.3 B/s`) |
+| **JAX CPU XLA `generate_jax` (`@jax.jit` prefill + `fori_loop`)** | `48B`: **`835.9 B/s`** (`0.06s`, **`808.3×`** vs Recompute `1.0 B/s`) \| `64B (2B warmup)`: 1-Stage FP32 **`1,123.5 B/s`** (warm **`5,993.2 B/s`**, `jit_prefill 5.04ms`), 2-Stage GQA FP32 **`2,790.9 B/s`** (warm **`4,168.5 B/s`**, `jit_prefill 9.10ms`), BF16+FP4 Baked **`1,368.4 / 720.4 B/s`** |
 | **`--grad-checkpoint` Peak VRAM Azalması (BF16 Fwd+Bwd)** | `5.69M (B=4, L=8192)`: **`1,201.2 → 376.8 MB` (`-68.6%`)** \| `5.69M (B=4, L=16384)`: **`2,371.8 → 727.1 MB` (`-69.3%`)** \| `Deep GQA 2xCore/4xGlob (B=2, L=8192)`: **`2,939.3 → 860.4 MB` (`-70.7%`)** |
 
 ---

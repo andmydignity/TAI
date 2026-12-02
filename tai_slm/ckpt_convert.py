@@ -61,6 +61,7 @@ def save_jax_checkpoint(
     state: dict,
     folded: bool = True,
     dataset: str = "",
+    fp4_qad: bool = False,
 ):
     cfg_obj = _coerce_cfg(arch, cfg)
     flat_p = _flatten_tree(params)
@@ -90,6 +91,7 @@ def save_jax_checkpoint(
         "config": cfg_obj.to_dict(),
         "folded": bool(folded),
         "dataset": dataset,
+        "fp4_qad": bool(fp4_qad),
         "param_keys": param_keys,
         "state_keys": state_keys,
         "bf16_keys": bf16_keys,
@@ -126,6 +128,7 @@ def load_jax_checkpoint(path: str):
         "state": _unflatten_tree(flat_s),
         "folded": meta.get("folded", False),
         "dataset": meta.get("dataset", ""),
+        "fp4_qad": meta.get("fp4_qad", False),
     }
 
 

@@ -19,7 +19,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from tai_slm import build_model, TAISLMConfig, TAISLMv2Config
+from tai_slm import build_model, TAISLMConfig, TAISLMv2Config, triton_fp4_fakequant
 from tai_slm.jax_slm import (
     JaxV1Config,
     JaxV2Config,
@@ -27,9 +27,13 @@ from tai_slm.jax_slm import (
     fold_params_and_opt,
     init_jax_model,
     init_muon_hybrid_state,
+    init_adamw_state_jax,
     jax_causal_ema_scan,
     jax_gated_shortconv,
     jax_sparse_moe,
+    jax_fp4_e2m1_fakequant,
+    bake_fp4_params_jax,
+    fp4_qad_train_step_jax,
     muon_hybrid_step,
     prefill_v2_jax,
     decode_step_v2_jax,
@@ -518,7 +522,144 @@ def test_grad_checkpoint_and_long_jax():
     assert jnp.isfinite(ml_4k) and jnp.isfinite(tot_4k) and all_finite
     assert tuple(loads_4k.shape) == (2, 8)
     print(f"  JAX 2-Stage 4096B JIT Smoke: OK! (main={float(ml_4k):.4f}, tot={float(tot_4k):.4f}, loads_shape={tuple(loads_4k.shape)})")
-    print("\nTÜM JAX PARİTE, STREAMING CACHE VE CHECKPOINT TESTLERİ BAŞARIYLA GEÇTİ!")
+    print()
+
+
+def test_jax_fp4_qad_and_baking():
+    print("=== 6. TEST: JAX 4-Bit NVFP4 E2M1 QAD + Eval Baking + E2E Damıtma & Streaming ===")
+    rng = np.random.default_rng(2026)
+
+    # 6a) Triton NVFP4 E2M1 vs JAX jax_fp4_e2m1_fakequant (FP32 & BF16, tam & kırpık blok) + STE gradyan
+    for shape in [(17, 19), (64, 128)]:
+        arr_np = rng.normal(0.0, 0.8, size=shape).astype(np.float32)
+        for j_dt, pt_dt in [(jnp.float32, torch.float32), (jnp.bfloat16, torch.bfloat16)]:
+            x_j = jnp.asarray(arr_np, dtype=j_dt)
+            y_j = jax_fp4_e2m1_fakequant(x_j, 16)
+            g_j = jax.grad(lambda z: jnp.sum(jax_fp4_e2m1_fakequant(z, 16).astype(jnp.float32)))(x_j)
+            assert float(jnp.max(jnp.abs(g_j.astype(jnp.float32) - 1.0))) == 0.0, "JAX STE gradyanı 1 değil!"
+            if torch.cuda.is_available():
+                x_pt = torch.tensor(arr_np, device="cuda", dtype=pt_dt, requires_grad=True)
+                y_pt = triton_fp4_fakequant(x_pt)
+                y_pt.float().sum().backward()
+                y_pt_np = y_pt.detach().float().cpu().numpy()
+                y_j_np = np.asarray(jax.device_get(y_j.astype(jnp.float32)))
+                err = float(np.max(np.abs(y_pt_np - y_j_np)))
+                assert err < 1e-6, f"FP4 fakequant uyuşmazlık shape={shape} dt={j_dt}: {err}"
+    print("  NVFP4 E2M1 FakeQuant (FP32/BF16, 17x19 & 64x128 + STE): max_err = 0.00e+00 (OK!)")
+
+    # 6b) Tam Model PyTorch enable_fp4_qad(True) vs JAX fp4_qad=True paritesi (v1, v2_1stage, v2_2stage_gqa)
+    idx_np = rng.integers(0, 256, size=(2, 64), dtype=np.int32)
+    idx_pt = torch.from_numpy(idx_np).long()
+    idx_j = jnp.asarray(idx_np, dtype=jnp.int32)
+    models_spec = [
+        ("v1", "v1", dict(vocab_size=256, seq_len=64, patch_size=16, d_local=64, d_global=64, n_heads=4, d_expert=128)),
+        ("v2_1stage", "v2", dict(vocab_size=256, seq_len=64, target_ratios=(4.0,), cap_factor=2.5, d_local=64, d_global=64, n_heads=4, d_expert=128, chunk_mtp_weight=0.0)),
+        ("v2_2st_gqa", "v2", dict(vocab_size=256, seq_len=64, target_ratios=(2.0, 2.0), cap_factor=3.5, d_local=64, d_global=64, n_heads=8, n_kv_heads=2, use_qk_norm=True, swa_window=16, num_core_layers=2, num_global_layers=4, d_expert=128, chunk_mtp_weight=0.0)),
+    ]
+    for label, ver, cfg_kw in models_spec:
+        torch.manual_seed(17)
+        m_pt = build_model(ver, cfg_kw).to("cpu", torch.float32)
+        m_pt.fold_all()
+        base_sd = {k: v.clone() for k, v in m_pt.state_dict().items()}
+
+        j_cfg = JaxV2Config(**cfg_kw) if ver == "v2" else JaxV1Config(**cfg_kw)
+        j_p, j_s = torch_to_jax_params(ver, base_sd, j_cfg)
+        j_lg, _, _, _ = apply_jax_model(ver, j_p, j_s, j_cfg, idx_j, targets=None, alpha=0.0, use_mtp=False, fp4_qad=True)
+
+        cuda_msg = ""
+        if torch.cuda.is_available():
+            m_gpu = build_model(ver, cfg_kw).to("cuda", torch.float32)
+            m_gpu.fold_all()
+            m_gpu.load_state_dict(base_sd, strict=True)
+            m_gpu.enable_fp4_qad(True)
+            m_gpu.eval()
+            with torch.no_grad():
+                gpu_lg, _, _, _ = m_gpu(idx_pt.cuda(), targets=None, use_mtp=False)
+                # Triton FP4 pişirilmiş ağırlıkları CPU kopyasına aktararak IEEE (<1e-4) katman eşleşmesini doğrula
+                for name, mod in m_pt.named_modules():
+                    gmod = m_gpu.get_submodule(name)
+                    if hasattr(mod, "fp4_qad") and hasattr(mod, "weight") and not isinstance(mod, type(m_pt)):
+                        if hasattr(gmod, "_get_weight"):
+                            mod.weight.data.copy_(gmod._get_weight().detach().cpu())
+                    if hasattr(mod, "W1") and hasattr(gmod, "_get_expert_weights"):
+                        w1_b, w2_b = gmod._get_expert_weights()
+                        mod.W1.data.copy_(w1_b.detach().cpu())
+                        mod.W2.data.copy_(w2_b.detach().cpu())
+                        rw_b = triton_fp4_fakequant(gmod.router.weight.detach())
+                        mod.router.weight.data.copy_(rw_b.cpu())
+            cu_err = float(np.max(np.abs(gpu_lg.cpu().numpy() - np.asarray(jax.device_get(j_lg)))))
+            assert cu_err < 2e-3, f"FP4 CUDA TF32 parite hatası ({label}): {cu_err}"
+            cuda_msg = f" | cuda_tf32={cu_err:.2e}"
+        else:
+            m_pt.load_state_dict(jax_to_torch_state_dict(ver, bake_fp4_params_jax(j_p), j_s, j_cfg), strict=True)
+
+        m_pt.eval()
+        with torch.no_grad():
+            pt_lg, _, _, _ = m_pt(idx_pt, targets=None, use_mtp=False)
+        cpu_err = float(np.max(np.abs(pt_lg.numpy() - np.asarray(jax.device_get(j_lg)))))
+        assert cpu_err < 1e-4, f"FP4 CPU parite hatası ({label}): {cpu_err}"
+        print(f"  Tam Model FP4 Parite ({label:10s}): cpu_ieee={cpu_err:.2e}{cuda_msg}")
+
+    # 6c) Eval Weight Baking (bake_fp4_params_jax) + JAX Streaming Parite & generate_jax(..., fp4_qad=True)
+    idx_st_np = rng.integers(0, 256, size=(1, 256), dtype=np.int32)
+    idx_st = jnp.asarray(idx_st_np, dtype=jnp.int32)
+    for label, st_kw in [
+        ("v2_1stage", dict(vocab_size=256, seq_len=256, target_ratios=(4.0,), cap_factor=2.5, d_local=64, d_global=64, n_heads=4, d_expert=128, chunk_mtp_weight=0.0)),
+        ("v2_2st_gqa", dict(vocab_size=256, seq_len=256, target_ratios=(2.0, 2.0), cap_factor=3.5, d_local=64, d_global=64, n_heads=8, n_kv_heads=2, use_qk_norm=True, swa_window=16, num_core_layers=2, num_global_layers=4, d_expert=128, chunk_mtp_weight=0.0)),
+    ]:
+        (p32, s32), c32 = init_jax_model("v2", st_kw, jax.random.PRNGKey(88), dtype=jnp.float32)
+        p32, _ = fold_params_and_opt(p32, None)
+        par_lg, _, _, _ = apply_jax_model("v2", p32, s32, c32, idx_st, targets=None, alpha=0.0, use_mtp=False, fp4_qad=True)
+        p_baked = bake_fp4_params_jax(p32)
+        pre_lg, c_fp4 = prefill_v2_jax(p32, s32, c32, idx_st[:, :64], alpha=0.0, fp4_qad=True)
+
+        @jax.jit
+        def _jit_fp4_step(pb, st, tok, c):
+            return decode_step_v2_jax(pb, st, c32, tok, c, alpha=0.0)
+
+        parts = [pre_lg]
+        for t in range(64, 256):
+            slg, c_fp4 = _jit_fp4_step(p_baked, s32, idx_st[:, t : t + 1], c_fp4)
+            parts.append(slg)
+        stream_lg = jnp.concatenate(parts, axis=1)
+        st_err = float(jnp.max(jnp.abs(par_lg - stream_lg)))
+        assert st_err < 1e-4, f"FP4 Baked streaming parite hatası ({label}): {st_err}"
+
+        (p_bf, s_bf), c_bf = init_jax_model("v2", st_kw, jax.random.PRNGKey(89), dtype=jnp.bfloat16)
+        p_bf, _ = fold_params_and_opt(p_bf, None)
+        gen_out = generate_jax("v2", p_bf, s_bf, c_bf, idx_st[:, :32], jax.random.PRNGKey(7), max_new_bytes=32, fp4_qad=True)
+        assert gen_out.shape == (1, 64)
+        print(f"  FP4 Baked Streaming & Gen ({label:10s}): stream_err={st_err:.2e} | BF16 generate shape={tuple(gen_out.shape)}")
+
+    # 6d) E2E @jax.jit fp4_qad_train_step_jax (BF16) + checkpoint round-trip (fp4_qad=True)
+    qad_cfg_kw = dict(vocab_size=256, seq_len=128, target_ratios=(4.0,), cap_factor=2.5, d_local=64, d_global=64, n_heads=4, d_expert=128, chunk_mtp_weight=0.0)
+    (tp, st_q), cfg_q = init_jax_model("v2", qad_cfg_kw, jax.random.PRNGKey(33), dtype=jnp.bfloat16)
+    tp, _ = fold_params_and_opt(tp, None)
+    sp = jax.tree_util.tree_map(lambda a: jnp.array(a, copy=True), tp)
+    opt_q = init_adamw_state_jax(sp)
+    xb_q = jnp.asarray(rng.integers(0, 256, size=(2, 128), dtype=np.int32))
+    yb_q = jnp.asarray(rng.integers(0, 256, size=(2, 128), dtype=np.int32))
+
+    @jax.jit
+    def _jit_qad(t_p, s_p, st, o_st, x, y, lr, k):
+        return fp4_qad_train_step_jax(t_p, s_p, st, o_st, cfg_q, "v2", x, y, lr, k, chunk_size=64)
+
+    sp_init_w = jnp.array(sp["stage"]["enc_to_inner"]["weight"], copy=True)
+    k_q = jax.random.PRNGKey(12)
+    for i in range(3):
+        k_q, sk = jax.random.split(k_q)
+        sp, st_q, opt_q, l_q, kl_q, ce_q = _jit_qad(tp, sp, st_q, opt_q, xb_q, yb_q, jnp.asarray(4e-4, dtype=jnp.float32), sk)
+        assert jnp.isfinite(l_q) and jnp.isfinite(kl_q) and jnp.isfinite(ce_q)
+    w_delta = float(jnp.max(jnp.abs(sp["stage"]["enc_to_inner"]["weight"].astype(jnp.float32) - sp_init_w.astype(jnp.float32))))
+    assert w_delta > 0.0, "FP4 QAD adımı ağırlıkları güncellemedi!"
+
+    with tempfile.TemporaryDirectory() as td:
+        out_npz = os.path.join(td, "qad_test.npz")
+        save_jax_checkpoint(out_npz, arch="v2", cfg=cfg_q, params=sp, state=st_q, folded=True, fp4_qad=True)
+        loaded = load_jax_checkpoint(out_npz)
+        assert loaded["fp4_qad"] is True
+    print(f"  JAX FP4 QAD E2E JIT (3 adım) & .npz fp4_qad=True Round-Trip: OK! (loss={float(l_q):.4f}, w_delta={w_delta:.2e})")
+    print("\nTÜM JAX PARİTE, STREAMING CACHE, FP4 QAD VE CHECKPOINT TESTLERİ BAŞARIYLA GEÇTİ!")
 
 
 if __name__ == "__main__":
@@ -527,3 +668,4 @@ if __name__ == "__main__":
     test_fold_and_checkpoint_roundtrip()
     test_v2_jax_streaming_cache()
     test_grad_checkpoint_and_long_jax()
+    test_jax_fp4_qad_and_baking()

@@ -49,6 +49,21 @@ def _make_sample_bytes(length: int) -> list:
     return list(rep)
 
 
+def _count_global_kv_bytes(inner_cache) -> int:
+    """Global omurgadaki tüm KV cache ('k', 'v') tensörlerinin toplam bayt boyutunu ölç."""
+    total = 0
+    if isinstance(inner_cache, dict):
+        for k, v in inner_cache.items():
+            if k in ("k", "v") and isinstance(v, torch.Tensor):
+                total += v.numel() * v.element_size()
+            else:
+                total += _count_global_kv_bytes(v)
+    elif isinstance(inner_cache, (list, tuple)):
+        for item in inner_cache:
+            total += _count_global_kv_bytes(item)
+    return total
+
+
 def test_fp32_parity():
     print("=== 1. TEST: FP32 Birebir Akışkan Parite (CPU IEEE < 1e-4 & CUDA TF32 < 2e-3, M > 32 SWA Sarımı) ===")
     seq_len = 256
@@ -58,6 +73,8 @@ def test_fp32_parity():
     configs = [
         ("v2_1stage", dict(seq_len=seq_len, target_ratios=(4.0,), cap_factor=2.5, d_local=64, d_global=64, n_heads=4, d_expert=128, num_experts=8, top_k=2, num_loops=2, chunk_mtp_weight=0.0)),
         ("v2_2stage", dict(seq_len=seq_len, target_ratios=(2.0, 2.0), cap_factor=3.5, d_local=64, d_global=64, n_heads=4, d_expert=128, num_experts=8, top_k=2, num_loops=2, chunk_mtp_weight=0.0)),
+        ("v2_1st_gqa", dict(seq_len=seq_len, target_ratios=(4.0,), cap_factor=2.5, d_local=64, d_global=64, n_heads=8, n_kv_heads=2, use_qk_norm=True, rope_theta=500000.0, swa_window=16, num_core_layers=2, num_global_layers=4, d_expert=128, num_experts=8, top_k=2, num_loops=2, chunk_mtp_weight=0.0)),
+        ("v2_2st_gqa", dict(seq_len=seq_len, target_ratios=(2.0, 2.0), cap_factor=3.5, d_local=64, d_global=64, n_heads=8, n_kv_heads=2, use_qk_norm=True, rope_theta=500000.0, swa_window=16, num_core_layers=2, num_global_layers=4, d_expert=128, num_experts=8, top_k=2, num_loops=2, chunk_mtp_weight=0.0)),
     ]
 
     devices = [torch.device("cpu")]
@@ -106,6 +123,20 @@ def test_fp32_parity():
                 )
                 assert chunks_executed > 32, f"SWA halka tamponu test edilemedi: global_chunks={chunks_executed} <= 32"
                 assert max_err < tol, f"{dev.type} parite hatası ({max_err}) >= {tol}"
+
+    # 4:1 GQA Global KV Cache bellek tasarrufu kontrolü
+    mha_cfg = TAISLMv2Config(seq_len=256, target_ratios=(4.0,), cap_factor=2.5, d_local=64, d_global=64, n_heads=8, n_kv_heads=8, swa_window=16, num_core_layers=2, num_global_layers=4, d_expert=128, chunk_mtp_weight=0.0)
+    gqa_cfg = TAISLMv2Config(seq_len=256, target_ratios=(4.0,), cap_factor=2.5, d_local=64, d_global=64, n_heads=8, n_kv_heads=2, swa_window=16, num_core_layers=2, num_global_layers=4, d_expert=128, chunk_mtp_weight=0.0)
+    m_mha = build_model("v2", mha_cfg).eval()
+    m_gqa = build_model("v2", gqa_cfg).eval()
+    with torch.no_grad():
+        c_mha = m_mha.prefill_stream(torch.tensor([idx_np[:64]], dtype=torch.long))[1]
+        c_gqa = m_gqa.prefill_stream(torch.tensor([idx_np[:64]], dtype=torch.long))[1]
+    kv_b_mha = _count_global_kv_bytes(c_mha["inner"])
+    kv_b_gqa = _count_global_kv_bytes(c_gqa["inner"])
+    kv_ratio = kv_b_mha / max(1, kv_b_gqa)
+    print(f"  GQA Global KV Cache Tasarrufu (8:2): MHA={kv_b_mha/1024:.1f} KB vs GQA={kv_b_gqa/1024:.1f} KB ({kv_ratio:.2f}x daha küçük)")
+    assert abs(kv_ratio - 4.0) < 1e-6, f"Beklenen 4.0x KV küçülmesi elde edilemedi: {kv_ratio}"
     print()
 
 
@@ -263,6 +294,99 @@ def test_ckpt_parity_and_benchmarks():
         f"StreamCache={dt_cpu_c:5.2f}s ({gen_cpu_len/dt_cpu_c:6.1f} B/s) | "
         f"Hızlanma={dt_cpu_nc/dt_cpu_c:5.1f}x | DecodeSkip={st_cpu['decode_skip_rate']*100:.1f}%"
     )
+    print()
+
+
+def test_2stage_cuda_graph_parity_and_bench():
+    print("=== 4. TEST: 2-Stage N-Stage CUDA Graph Streaming Parite & Hız (GQA + QK-Norm + 2xCore/4xGlobal) ===")
+    if not torch.cuda.is_available():
+        print("  CUDA yok; 2-Stage CUDA Graph testi atlandı.\n")
+        return
+
+    gpu = torch.device("cuda")
+    torch.manual_seed(7)
+    cfg = TAISLMv2Config(
+        seq_len=512,
+        target_ratios=(2.0, 2.0),
+        cap_factor=3.0,
+        d_local=128,
+        d_global=192,
+        n_heads=8,
+        n_kv_heads=2,
+        use_qk_norm=True,
+        rope_theta=500000.0,
+        swa_window=32,
+        num_core_layers=2,
+        num_global_layers=4,
+        d_expert=256,
+        num_experts=8,
+        top_k=2,
+        num_loops=2,
+        chunk_mtp_weight=0.0,
+        use_post_norm=True,
+        use_foldable_ffn=True,
+    )
+    m2 = build_model("v2", cfg).to(device=gpu, dtype=torch.bfloat16)
+    m2.fold_all()
+    m2.eval()
+
+    p_chk = torch.tensor([_make_sample_bytes(256)], dtype=torch.long, device=gpu)
+    for fp4_flag, tag in [(False, "BF16"), (True, "FP4-Baked")]:
+        m2.enable_fp4_qad(fp4_flag)
+        _ = m2.generate_stream(p_chk, max_new_bytes=16, temperature=1e-4, top_k=1, cuda_graph=True)
+        torch.manual_seed(1234)
+        out_eag, st_e = m2.generate_stream(p_chk, max_new_bytes=64, temperature=1e-4, top_k=1, return_stats=True, cuda_graph=False)
+        torch.manual_seed(1234)
+        out_cg, st_cg = m2.generate_stream(p_chk, max_new_bytes=64, temperature=1e-4, top_k=1, return_stats=True, cuda_graph=True)
+        assert torch.equal(out_eag, out_cg), f"2-Stage {tag} CUDA Graph vs Eager greedy eşleşmedi!"
+        assert st_e["decode_boundary_bytes"] == st_cg["decode_boundary_bytes"]
+        assert st_e["stage_decode_boundaries"] == st_cg["stage_decode_boundaries"]
+        assert len(st_cg["stage_decode_boundaries"]) == 2
+        print(
+            f"  2-Stage CUDA Graph Greedy Parite [{tag}]: 64/64 Byte Birebir Eşit! "
+            f"(stage_bnds={st_cg['stage_decode_boundaries']})"
+        )
+
+    m2.enable_fp4_qad(False)
+    p_len, gen_len = 512, 512
+    prompt = torch.tensor([_make_sample_bytes(p_len)], dtype=torch.long, device=gpu)
+    _ = m2.generate(prompt, max_new_bytes=8, use_cache=False)
+    _ = m2.generate_stream(prompt, max_new_bytes=16, cuda_graph=False)
+    _ = m2.generate_stream(prompt, max_new_bytes=16, cuda_graph=True)
+    torch.cuda.synchronize()
+
+    torch.manual_seed(42)
+    t0 = time.perf_counter()
+    _ = m2.generate(prompt, max_new_bytes=gen_len, use_cache=False)
+    torch.cuda.synchronize()
+    dt_nc = time.perf_counter() - t0
+
+    torch.manual_seed(42)
+    t0 = time.perf_counter()
+    _, st_eag = m2.generate_stream(prompt, max_new_bytes=gen_len, return_stats=True, cuda_graph=False)
+    torch.cuda.synchronize()
+    dt_eag = time.perf_counter() - t0
+
+    torch.manual_seed(42)
+    t0 = time.perf_counter()
+    _, st_cg = m2.generate_stream(prompt, max_new_bytes=gen_len, return_stats=True, cuda_graph=True)
+    torch.cuda.synchronize()
+    dt_cg = time.perf_counter() - t0
+
+    m2.enable_fp4_qad(True)
+    _ = m2.generate_stream(prompt, max_new_bytes=16, cuda_graph=True)
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    _, st_f4 = m2.generate_stream(prompt, max_new_bytes=gen_len, return_stats=True, cuda_graph=True)
+    torch.cuda.synchronize()
+    dt_f4 = time.perf_counter() - t0
+    m2.enable_fp4_qad(False)
+
+    print(
+        f"  2-Stage GPU Hız ({p_len}B + {gen_len}B): Recompute={gen_len/dt_nc:6.1f} B/s | "
+        f"EagerStream={gen_len/dt_eag:6.1f} B/s | CUDAGraph={gen_len/dt_cg:6.1f} B/s ({dt_eag/dt_cg:.2f}x CG/Eager, "
+        f"{dt_nc/dt_cg:.1f}x Recompute) | FP4-CG={gen_len/dt_f4:6.1f} B/s | stage_bnds={st_cg['stage_decode_boundaries']}"
+    )
     print("\nTÜM V2 STREAMING CACHE DOĞRULAMA VE HIZ TESTLERİ BAŞARIYLA GEÇTİ!")
 
 
@@ -270,3 +394,4 @@ if __name__ == "__main__":
     test_fp32_parity()
     test_unbounded_cache_growth()
     test_ckpt_parity_and_benchmarks()
+    test_2stage_cuda_graph_parity_and_bench()

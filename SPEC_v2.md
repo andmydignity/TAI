@@ -1,6 +1,6 @@
 # TAI-SLM v2 Mimari Spesifikasyonu (Güncel & Kendi Kendine Yeterli Referans)
 
-> **Özet:** **TAI-SLM v2**, tokenizer kullanmayan (`vocab = 256` ham UTF-8 byte akışı), **H-Net Dynamic Chunking** ile semantik sınırlarda dinamik sıkıştırma yapan, **2-Turlu Looped Sparse MoE (`8E Top-2 + Shared`)**, **Plain 2L-FFN + Saf Pre-Norm**, **Byte-MTP + Chunk-MTP**, **Olay-Güdümlü 3-Aşamalı CUDA Graph Streaming** ve **4-Bit NVFP4 E2M1 QAD** destekli tek-paketli (PyTorch/Triton + saf JAX/XLA) bir SLM mimarisidir.
+> **Özet:** **TAI-SLM v2**, tokenizer kullanmayan (`vocab = 256` ham UTF-8 byte akışı), **H-Net Dynamic Chunking** ile semantik sınırlarda dinamik sıkıştırma yapan, **2-Turlu Looped Sparse MoE (`8E Top-2 + Shared`)**, **Plain 2L-FFN + Saf Pre-Norm**, **Byte-MTP + Chunk-MTP**, **Olay-Güdümlü Rekürsif N-Aşamalı CUDA Graph Streaming (1-Stage: 3-aşama, 2-Stage: 5-aşama)**, **Opsiyonel GQA / QK-Norm / Uzun RoPE / Activation Checkpointing** ve **4-Bit NVFP4 E2M1 QAD** destekli tek-paketli (PyTorch/Triton + saf JAX/XLA) bir SLM mimarisidir.
 >
 > **Varsayılan Prototip Ölçeği (`d_local=192, d_global=256, d_expert=512, 8E Top-2`):**
 > - **Eğitim:** `5,691,842` parametre (`10.86 MB` BF16)
@@ -28,7 +28,14 @@ Bu tablo **şu an varsayılan olarak açık** olan mimariyi ve A/B testleriyle k
 | `use_second_conv` | **`False`** | **Kapalı (Eski)** | `Core` içinde v1.1'deki 2. ShortConv kaldırıldı; tek `1×ShortConv (k=7)` varsayılan. |
 | `use_cross_pass_gate` | **`False`** | **Kapalı (Eski)** | Turlar arası ekstra `cross_pass_gate` kaldırıldı; `step_emb` + residual akış yeterli. |
 | `detach_moe_input` | **`False`** | **Kapalı (Eski)** | **Tam-`dX` MoE:** Uzmanlardan alt katmana tam gradyan (`dX`) akar (v1.1'de koparılmıştı). |
-| `generate(..., use_cache=True)` | **`True`** | **Aktif** | Olay-güdümlü streaming cache + GPU'da otomatik 3-aşamalı CUDA Graph (`cuda_graph=True`). |
+| `generate(..., use_cache=True)` | **`True`** | **Aktif** | Olay-güdümlü streaming cache + GPU'da otomatik N-Aşamalı rekürsif CUDA Graph (`cuda_graph=True`; 1-Stage: 3-graph, 2-Stage: 5-graph). |
+| `n_kv_heads` (`--n-kv-heads`) | `None` (`=n_heads`) | **Opsiyonel** | Grouped-Query Attention KV kafa sayısı (`n_kv_heads \| n_heads`); `8:2` GQA ile Global KV-Cache **`4.00×`** küçülür. |
+| `use_qk_norm` (`--qk-norm`) | `False` | **Opsiyonel** | Büyük ölçekte logit patlamasını önlemek için `HeadWiseGatedAttention` Q/K kafalarına `RMSNorm`. |
+| `rope_theta` (`--rope-theta`) | `10000.0` | **Opsiyonel** | Uzun bağlam (`32K–256K`) için ayarlanabilir RoPE taban frekansı (ör. `500000.0`). |
+| `swa_window` (`--swa-window`) | `32` | **Opsiyonel** | `LoopedCoreBlock` SWA pencere genişliği (PyTorch SWA mask / FlexAttention & JAX `local_window_size`). |
+| `num_core_layers` / `num_global_layers` | `1` / `2` | **Opsiyonel** | `GlobalBackbone` derinlik ölçekleme (`Prelude` + `extra_preludes` + `Core` + `extra_cores` + `extra_postludes` + `Postlude`). |
+| `moe_bias_lr` / `moe_bias_cooldown_frac` | `5e-3` / `0.10` | **Aktif** | Eğitimin son `%10`'unda MoE `bias_lr`'yi lineer `0.0`'a düşürür (`CUDA Graph` güvenli `bias_lr_t` tamponu). |
+| `grad_checkpoint` (`--grad-checkpoint`) | `False` | **Opsiyonel** | Blok-seviyesi aktivasyon kontrol noktası (`LocalConvBlock`, `LoopedCoreBlock`, `GlobalSandwichBlock` — `use_reentrant=False` & `jax.checkpoint`). |
 
 ---
 
@@ -167,8 +174,10 @@ Triton'da birleşik `triton_causal_ema_scan` (adjoint backward ile), JAX'ta $O(\
 | **MoE Router** | Zero-Cat `[W_x, W_s]` ayrımı (`2*D` kopya yok) | Zero-Cat `[W_x, W_s]` ayrımı |
 | **CE & MTP Kayıpları** | `chunked_linear_cross_entropy` (`return_logits=False`, tam `(B,L,256)` yok) | `chunked_linear_ce_jax` (`jax.lax.scan` + `jax.checkpoint`) |
 | **Optimizer** | Multi-tensor pointer-array `BF16SRAdamW` + şekil-gruplu batched `BF16SRMuonHybrid` | Şekil-gruplu toplu `zeropower_via_newtonschulz5_jax` + bit-seviyesi SR |
-| **Eğitim Döngüsü** | Tek/Çift CUDA Graph (`--grad-accum` destekli `graph_micro` + `graph_opt`) | Tek `@jax.jit` (`--grad-accum` için `jax.lax.scan`) |
-| **Streaming Inference** | **3-Aşamalı CUDA Graph (`g_enc`, `g_inner`, `g_dec`)** + **Eval Weight Baking** (`FP4`/`MoE`/`Conv`) | Olay-güdümlü `jax.lax.cond` (`b_t == 0` iken `GlobalBackbone` atlanır) |
+| **Eğitim Döngüsü** | Tek/Çift CUDA Graph (`--grad-accum` destekli `graph_micro` + `graph_opt`, `bias_lr_t` cooldown) | Tek `@jax.jit` (`--grad-accum` için `jax.lax.scan`, çok-çekirdekli `all_expert_loads` + `bias_lr` cooldown) |
+| **Activation Checkpointing** | Blok-seviyesi `torch.utils.checkpoint(..., use_reentrant=False)` (`CUDA Graph` uyumlu) | Blok-seviyesi `jax.checkpoint` (`--grad-checkpoint`) |
+| **GQA & QK-Norm** | `SDPA` / `flex_attention(..., enable_gqa=True)` (`head_dim >= 16` koruma) + Q/K `RMSNorm` | `jax.nn.dot_product_attention` sıfır-kopya GQA + Q/K `RMSNorm` |
+| **Streaming Inference** | **Rekürsif N-Aşamalı CUDA Graph (`g_encs`, `g_backbone`, `g_decs` — 1-Stage: 3-graph, 2-Stage: 5-graph)** + **Eval Weight Baking** | Olay-güdümlü `jax.lax.cond` (`b_t == 0` iken atlanır, en iç `m_cap`) |
 
 ---
 
@@ -198,21 +207,25 @@ Triton'da birleşik `triton_causal_ema_scan` (adjoint backward ile), JAX'ta $O(\
 | **10K Adım Eğitim (`B=4, L=8192`, `328M B` = `%8.5` TinyStories, `35 dk`)** | **`ValLoss = 0.4765` (`BPB 0.69`, `PPL 1.61`)**, `155.1k B/s`, `1,357 MB` VRAM, MoE yükleri `[12.1 .. 13.3%]`, `LoopDiff = 0.422` |
 | **FP4 QAD (`250` adım, `4096B` / `8192B`)** | `4096B`: **`33.2s`**, `908 MB` VRAM \| `8192B`: **`65.4s`**, `1,470 MB` VRAM (`~2.49 MB` 4-bit, `+0.0106 BPB` held-out fark) |
 | **GPU 3-Aşamalı CUDA Graph Streaming (`2048B + 512B`)** | **BF16: `1,457.7 B/s`** (`16.4×` vs recompute) \| **FP4-Baked: `1,475.0 B/s`** (`62.8×` vs live fakequant, `64/64` greedy birebir parite) |
+| **GPU 2-Stage N-Stage CUDA Graph Streaming (`512B + 512B`, GQA `8:2`, `2×Core/4×Glob`)** | **BF16: `838.3 B/s`** (`4.52×` vs Eager `185.6 B/s`, `16.4×` vs Recompute `51.0 B/s`) \| **FP4-CG: `942.1 B/s`** (`64/64` greedy birebir parite) \| **GQA KV Cache: `4.00×` küçük (`104.0 KB` vs `416.0 KB`)** |
+| **`--grad-checkpoint` Peak VRAM Azalması (BF16 Fwd+Bwd)** | `5.69M (B=4, L=8192)`: **`1,201.2 → 376.8 MB` (`-68.6%`)** \| `5.69M (B=4, L=16384)`: **`2,371.8 → 727.1 MB` (`-69.3%`)** \| `Deep GQA 2xCore/4xGlob (B=2, L=8192)`: **`2,939.3 → 860.4 MB` (`-70.7%`)** |
 
 ---
 
 ## 8. Yapılacaklar (Gelecek Yol Haritası)
 
-- [ ] **Opsiyonel GQA (`n_kv_heads`) Desteği (PyTorch & JAX):**
-  - `HeadWiseGatedAttention` ve `jax_head_wise_gated_attention` içine `n_kv_heads: Optional[int] = None` (varsayılan `n_heads` → geriye %100 uyumlu MHA; `n_heads >= 8` büyük ölçeklerde `4:1 GQA`) eklenecek (`F.scaled_dot_product_attention(..., enable_gqa=True)`, `flex_attention(..., enable_gqa=True)` ve `jax.nn.dot_product_attention` sıfır-kopya GQA + KV-Cache küçültme).
-- [ ] **2-Stage CUDA Graph Streaming & Büyük Ölçek 2-Stage Optimizasyonu (PyTorch & JAX):**
-  - Şu an 1-Stage için çalışan 3-aşamalı CUDA Graph streaming (`g_enc`, `g_inner`, `g_dec`), `2-Stage` (`target_ratios=(3.0, 4.0)`) için rekürsif 5-aşamalı CUDA Graph'a (`g_enc1`, `g_enc2`, `g_inner`, `g_dec2`, `g_dec1`) genişletilecek ve JAX tarafındaki 2-Stage eğitim/streaming büyük ölçekte (`32K–256K` bağlam) doğrulanacak.
-- [ ] **Büyük Ölçek (`300M–2B`, `32K–256K` Bağlam) Stabilite & Kapasite Yükseltmeleri:**
-  - **QK-RMSNorm:** Attention logit patlamasını önlemek için `HeadWiseGatedAttention` içinde Q ve K'ye hafif `RMSNorm` (opsiyonel/büyük ölçekte varsayılan).
-  - **Konfigüre Edilebilir `rope_theta` (`10K → 500K/1M`) & YaRN:** `64K–256K` bağlamda uzun menzilli hatırlama için RoPE taban frekansı ölçekleme.
-  - **Konfigüre Edilebilir `swa_window` (`32 → 128–256`) & `GlobalBackbone` Derinliği:** `Core` katman/tur sayısı ve gerekirse `2 → 4` Global Attention seçeneği.
-  - **MoE `bias_lr` Cooldown:** Uzun eğitimlerin son `%10`'unda `bias_lr: 0.005 → 0.0` indirilerek uzman sınırlarının sabitlenmesi.
-  - **Blok-Seviyesi Activation Checkpointing & Çoklu-Cihaz Sharding:** `LocalConvBlock` / `LoopedCoreBlock` başına `remat` (`--grad-checkpoint`) + çoklu TPU/GPU için JAX `shard_map` / PyTorch FSDP2.
+- [x] **Opsiyonel GQA (`n_kv_heads`) Desteği (PyTorch & JAX):**
+  - `HeadWiseGatedAttention` ve `jax_head_wise_gated_attention` içine `n_kv_heads: Optional[int] = None` (varsayılan `n_heads` → geriye %100 uyumlu MHA; `--n-kv-heads` ile `4:1 GQA`) eklendi (`F.scaled_dot_product_attention(..., enable_gqa=True)`, `flex_attention(..., enable_gqa=True)` ve `jax.nn.dot_product_attention` sıfır-kopya GQA + `4.00×` Global KV-Cache küçültme doğrulandı).
+- [x] **2-Stage CUDA Graph Streaming & Büyük Ölçek 2-Stage Optimizasyonu (PyTorch & JAX):**
+  - `TAISLMv2.generate_stream` keyfi N kademeli rekürsif CUDA Graph yakalama/replay (`g_encs`, `g_backbone`, `g_decs` → 2-Stage için 5-graph) yapısına geçirildi (`64/64` greedy birebir parite, Eager'a göre `4.52×` hızlanma); JAX tarafında `generate_jax` en iç `m_cap` ve `4096B` 2-Stage JIT ileri/geri geçişleri doğrulandı.
+- [x] **Büyük Ölçek (`300M–2B`, `32K–256K` Bağlam) Stabilite & Kapasite Yükseltmeleri (Tek-Cihaz):**
+  - **QK-RMSNorm (`--qk-norm`):** `HeadWiseGatedAttention` / `jax_head_wise_gated_attention` içinde Q ve K'ye hafif `RMSNorm`.
+  - **Konfigüre Edilebilir `rope_theta` (`--rope-theta 10000 → 500000/1M`):** Uzun bağlamda RoPE taban frekansı ölçekleme.
+  - **Konfigüre Edilebilir `swa_window` (`--swa-window`) & `GlobalBackbone` Derinliği (`--num-core-layers`, `--num-global-layers`):** `Prelude`/`Postlude` `2 → 4+` Global Attention ve çoklu `LoopedCoreBlock` desteği (`extra_preludes`/`extra_cores`/`extra_postludes`, varsayılan anahtarlar korunarak).
+  - **MoE `bias_lr` Cooldown (`--moe-bias-lr`, `--moe-bias-cooldown`):** Eğitimin son `%10`'unda `bias_lr: 0.005 → 0.0` lineer düşüş (CUDA Graph güvenli `bias_lr_t` tamponu + JAX çok-çekirdekli `all_expert_loads`).
+  - **Blok-Seviyesi Activation Checkpointing (`--grad-checkpoint`):** `LocalConvBlock` / `LoopedCoreBlock` / `GlobalSandwichBlock` başına `use_reentrant=False` ve `jax.checkpoint` (RTX 3050'de `0.00` gradyan farkıyla **`-%68.6..-%70.7`** VRAM azalması).
+- [ ] **Çoklu-Cihaz Sharding & YaRN Bağlam Ekstrapolasyonu:**
+  - Çoklu TPU/GPU için JAX `shard_map` / PyTorch FSDP2 ve `256K+` ekstrapolasyon için YaRN frekans ölçekleme.
 - [ ] **Multimodal Enjeksiyon (`prefix_embeds` → `GlobalBackbone`):**
   - `GlobalBackbone` girişine opsiyonel `prefix_embeds: (B, P_mm, d_global)` desteği eklenerek byte-level `LocalEncoder`'ı hiç yormadan doğrudan semantik chunk düzeyine görsel/ses token'ları enjekte edilecek.
   - Dondurulmuş hazır bir encoder (**Görüntü:** `SigLIP` / `MobileCLIP`; **Ses:** `Whisper-tiny` encoder) + hafif 2-katmanlı MLP projektör (`d_enc → d_global`, `~0.5M` param) ile iki aşamalı hizalama:

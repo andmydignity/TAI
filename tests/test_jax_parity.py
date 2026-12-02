@@ -206,6 +206,7 @@ def test_full_model_parity():
         ("v2_1stage", dict(vocab_size=256, seq_len=S, target_ratios=(4.0,), cap_factor=1.5, ratio_loss_weight=0.03, d_local=64, d_global=64, n_heads=4, d_expert=128, num_experts=8, top_k=2, num_loops=2, mtp_depth=3)),
         ("v2_2stage", dict(vocab_size=256, seq_len=S, target_ratios=(3.0, 4.0), cap_factor=1.5, ratio_loss_weight=0.03, d_local=64, d_global=64, n_heads=4, d_expert=128, num_experts=8, top_k=2, num_loops=2, mtp_depth=3)),
         ("v2_fold_pn", dict(vocab_size=256, seq_len=S, target_ratios=(4.0,), cap_factor=1.5, ratio_loss_weight=0.03, d_local=64, d_global=64, n_heads=4, d_expert=128, num_experts=8, top_k=2, num_loops=2, mtp_depth=3, use_post_norm=True, use_foldable_ffn=True)),
+        ("v2_scaled", dict(vocab_size=256, seq_len=S, target_ratios=(2.0, 2.0), cap_factor=2.0, ratio_loss_weight=0.03, d_local=64, d_global=64, n_heads=8, n_kv_heads=2, use_qk_norm=True, rope_theta=500000.0, swa_window=16, num_core_layers=2, num_global_layers=4, d_expert=128, num_experts=8, top_k=2, num_loops=2, mtp_depth=3, use_post_norm=True, use_foldable_ffn=True)),
     ]
 
     for label, kw in cases:
@@ -256,6 +257,7 @@ def test_fold_and_checkpoint_roundtrip():
         ("v1", "v1", dict(vocab_size=256, seq_len=128, patch_size=16, d_local=64, d_global=64, n_heads=4, d_expert=128)),
         ("v2_2l_pn", "v2", dict(vocab_size=256, seq_len=128, target_ratios=(3.0, 4.0), d_local=64, d_global=64, n_heads=4, d_expert=128)),
         ("v2_3l_pn", "v2", dict(vocab_size=256, seq_len=128, target_ratios=(3.0, 4.0), d_local=64, d_global=64, n_heads=4, d_expert=128, use_post_norm=True, use_foldable_ffn=True)),
+        ("v2_scaled", "v2", dict(vocab_size=256, seq_len=128, target_ratios=(2.0, 2.0), cap_factor=2.0, d_local=64, d_global=64, n_heads=8, n_kv_heads=2, use_qk_norm=True, rope_theta=500000.0, swa_window=16, num_core_layers=2, num_global_layers=4, d_expert=128, use_post_norm=True, use_foldable_ffn=True)),
     ]:
         with tempfile.TemporaryDirectory() as td:
             # FP32 tam kesin katlama kontrolü + BF16 roundtrip kontrolü
@@ -303,6 +305,20 @@ def test_fold_and_checkpoint_roundtrip():
     print()
 
 
+def _count_jax_kv_bytes(tree) -> int:
+    total = 0
+    if isinstance(tree, dict):
+        for k, v in tree.items():
+            if k in ("k", "v") and hasattr(v, "nbytes"):
+                total += int(v.nbytes)
+            else:
+                total += _count_jax_kv_bytes(v)
+    elif isinstance(tree, (list, tuple)):
+        for item in tree:
+            total += _count_jax_kv_bytes(item)
+    return total
+
+
 def test_v2_jax_streaming_cache():
     print("=== 4. TEST: JAX v2 Olay-Güdümlü Akışkan Önbellek (jax.lax.cond, FP32 < 1e-4) ===")
     seq_len = 256
@@ -313,6 +329,8 @@ def test_v2_jax_streaming_cache():
     configs = [
         ("v2_1stage", dict(vocab_size=256, seq_len=seq_len, target_ratios=(4.0,), cap_factor=2.5, d_local=64, d_global=64, n_heads=4, d_expert=128, num_experts=8, top_k=2, num_loops=2, chunk_mtp_weight=0.0)),
         ("v2_2stage", dict(vocab_size=256, seq_len=seq_len, target_ratios=(2.0, 2.0), cap_factor=3.5, d_local=64, d_global=64, n_heads=4, d_expert=128, num_experts=8, top_k=2, num_loops=2, chunk_mtp_weight=0.0)),
+        ("v2_1st_gqa", dict(vocab_size=256, seq_len=seq_len, target_ratios=(4.0,), cap_factor=2.5, d_local=64, d_global=64, n_heads=8, n_kv_heads=2, use_qk_norm=True, rope_theta=500000.0, swa_window=16, num_core_layers=2, num_global_layers=4, d_expert=128, num_experts=8, top_k=2, num_loops=2, chunk_mtp_weight=0.0)),
+        ("v2_2st_gqa", dict(vocab_size=256, seq_len=seq_len, target_ratios=(2.0, 2.0), cap_factor=3.5, d_local=64, d_global=64, n_heads=8, n_kv_heads=2, use_qk_norm=True, rope_theta=500000.0, swa_window=16, num_core_layers=2, num_global_layers=4, d_expert=128, num_experts=8, top_k=2, num_loops=2, chunk_mtp_weight=0.0)),
     ]
 
     modes = [
@@ -359,6 +377,20 @@ def test_v2_jax_streaming_cache():
             assert chunks_executed > 32, f"SWA halka tamponu test edilemedi: global_chunks={chunks_executed} <= 32"
             assert max_err < 1e-4, f"JAX streaming parite hatası >= 1e-4: {max_err}"
 
+    # JAX 4:1 GQA Global KV Cache bellek tasarrufu kontrolü
+    (p_mha, s_mha), cfg_mha = init_jax_model(
+        "v2", dict(vocab_size=256, seq_len=256, target_ratios=(4.0,), cap_factor=2.5, d_local=64, d_global=64, n_heads=8, n_kv_heads=8, swa_window=16, num_core_layers=2, num_global_layers=4, d_expert=128, chunk_mtp_weight=0.0), jax.random.PRNGKey(5), dtype=jnp.float32
+    )
+    (p_gqa, s_gqa), cfg_gqa = init_jax_model(
+        "v2", dict(vocab_size=256, seq_len=256, target_ratios=(4.0,), cap_factor=2.5, d_local=64, d_global=64, n_heads=8, n_kv_heads=2, swa_window=16, num_core_layers=2, num_global_layers=4, d_expert=128, chunk_mtp_weight=0.0), jax.random.PRNGKey(5), dtype=jnp.float32
+    )
+    _, cm_j = prefill_v2_jax(p_mha, s_mha, cfg_mha, idx_j[:, :prefill_len], alpha=0.0)
+    _, cg_j = prefill_v2_jax(p_gqa, s_gqa, cfg_gqa, idx_j[:, :prefill_len], alpha=0.0)
+    jax_kv_mha = _count_jax_kv_bytes(cm_j["inner"])
+    jax_kv_gqa = _count_jax_kv_bytes(cg_j["inner"])
+    assert jax_kv_mha == 4 * jax_kv_gqa, f"JAX GQA KV tasarrufu 4x değil: {jax_kv_mha} vs {jax_kv_gqa}"
+    print(f"  JAX GQA Global KV Cache Tasarrufu (8:2): MHA={jax_kv_mha/1024:.1f} KB vs GQA={jax_kv_gqa/1024:.1f} KB ({jax_kv_mha/jax_kv_gqa:.2f}x)")
+
     # Hız & generate_jax(..., use_cache=True vs False) testi (48 vs 16 yeni byte karşılaştırmalı B/s)
     (params_b, state_b), cfg_b = init_jax_model(
         "v2",
@@ -385,6 +417,107 @@ def test_v2_jax_streaming_cache():
     bps_c, bps_nc = 48.0 / dt_c, 16.0 / dt_nc
     assert out_c.shape == (1, prompt.shape[1] + 48) and out_nc.shape == (1, prompt.shape[1] + 16)
     print(f"  generate_jax (v2): Recompute={bps_nc:.1f} B/s ({dt_nc:.2f}s/16B) | StreamCache={bps_c:.1f} B/s ({dt_c:.2f}s/48B) [{bps_c/bps_nc:.1f}x]")
+    print()
+
+
+def test_grad_checkpoint_and_long_jax():
+    print("=== 5. TEST: Activation Checkpointing Gradyan Paritesi (PyTorch & JAX) + JAX 2-Stage 4096B JIT ===")
+    rng = np.random.default_rng(101)
+    idx_np = rng.integers(0, 256, size=(2, 128), dtype=np.int64)
+    tgt_np = rng.integers(0, 256, size=(2, 128), dtype=np.int64)
+    idx_pt, tgt_pt = torch.from_numpy(idx_np), torch.from_numpy(tgt_np)
+
+    # 5a) PyTorch grad_checkpoint=False vs True birebir gradyan paritesi
+    base_kw = dict(
+        vocab_size=256, seq_len=128, target_ratios=(2.0, 2.0), cap_factor=2.0,
+        d_local=64, d_global=64, n_heads=8, n_kv_heads=2, use_qk_norm=True,
+        rope_theta=500000.0, swa_window=16, num_core_layers=2, num_global_layers=4,
+        d_expert=128, num_experts=8, top_k=2, num_loops=2, mtp_depth=3,
+        use_post_norm=True, use_foldable_ffn=True, use_cross_pass_gate=True,
+        grad_checkpoint=False,
+    )
+    torch.manual_seed(321)
+    m_ref = build_model("v2", dict(base_kw, grad_checkpoint=False)).to("cpu", torch.float32)
+    m_chk = build_model("v2", dict(base_kw, grad_checkpoint=True)).to("cpu", torch.float32)
+    m_chk.load_state_dict({k: v.clone() for k, v in m_ref.state_dict().items()}, strict=True)
+    m_ref.set_fold_anneal(0.7)
+    m_chk.set_fold_anneal(0.7)
+    m_ref.train()
+    m_chk.train()
+
+    _, l_ref, _, _ = m_ref(idx_pt, tgt_pt, use_mtp=True)
+    l_ref.backward()
+    _, l_chk, _, _ = m_chk(idx_pt, tgt_pt, use_mtp=True)
+    l_chk.backward()
+
+    pt_loss_diff = abs(l_ref.item() - l_chk.item())
+    pt_grad_max = 0.0
+    n_pt_grads = 0
+    for (n1, p1), (n2, p2) in zip(m_ref.named_parameters(), m_chk.named_parameters()):
+        assert n1 == n2
+        assert p1.grad is not None and p2.grad is not None, f"Eksik grad: {n1}"
+        n_pt_grads += 1
+        d = (p1.grad - p2.grad).abs().max().item()
+        pt_grad_max = max(pt_grad_max, d)
+    m_ref.set_grad_checkpoint(True)
+    assert m_ref.config.grad_checkpoint is True
+    m_ref.set_grad_checkpoint(False)
+    print(f"  PyTorch GradCkpt Parite ({n_pt_grads} param): loss_diff={pt_loss_diff:.2e} | max_grad_diff={pt_grad_max:.2e}")
+    assert pt_loss_diff < 1e-6 and pt_grad_max < 1e-5
+
+    # 5b) JAX jax.checkpoint False vs True birebir gradyan paritesi
+    j_cfg_off = JaxV2Config(**base_kw)
+    j_cfg_on = JaxV2Config(**dict(base_kw, grad_checkpoint=True))
+    j_params, j_state = torch_to_jax_params("v2", m_ref.state_dict(), j_cfg_off)
+    idx_j = jnp.asarray(idx_np, dtype=jnp.int32)
+    tgt_j = jnp.asarray(tgt_np, dtype=jnp.int32)
+
+    def _loss_fn(p, cfg_obj):
+        _, tot, _, aux = apply_jax_model("v2", p, j_state, cfg_obj, idx_j, tgt_j, alpha=0.7, use_mtp=True)
+        return tot, aux
+
+    (j_l_off, _), g_off = jax.value_and_grad(lambda p: _loss_fn(p, j_cfg_off), has_aux=True)(j_params)
+    (j_l_on, _), g_on = jax.value_and_grad(lambda p: _loss_fn(p, j_cfg_on), has_aux=True)(j_params)
+    j_loss_diff = abs(float(j_l_off) - float(j_l_on))
+    j_grad_diffs = [
+        float(jnp.max(jnp.abs(a - b)))
+        for a, b in zip(jax.tree_util.tree_leaves(g_off), jax.tree_util.tree_leaves(g_on))
+    ]
+    j_grad_max = max(j_grad_diffs)
+    print(f"  JAX GradCkpt Parite ({len(j_grad_diffs)} leaf): loss_diff={j_loss_diff:.2e} | max_grad_diff={j_grad_max:.2e}")
+    assert j_loss_diff < 1e-6 and j_grad_max < 1e-5
+
+    # 5c) JAX 2-Stage 4096B JIT Smoke Test (GQA + QK-Norm + 2xCore/4xGlobal + grad_checkpoint)
+    (p4k, s4k), cfg4k = init_jax_model(
+        "v2",
+        dict(
+            vocab_size=256, seq_len=4096, target_ratios=(4.0, 2.0), cap_factor=1.5,
+            d_local=64, d_global=64, n_heads=4, n_kv_heads=2, use_qk_norm=True,
+            rope_theta=500000.0, swa_window=64, num_core_layers=2, num_global_layers=4,
+            d_expert=128, num_experts=8, top_k=2, num_loops=2, mtp_depth=2,
+            chunk_mtp_weight=0.1, chunk_mtp_horizons=2, chunk_mtp_bytes=4,
+            use_post_norm=True, use_foldable_ffn=True, grad_checkpoint=True,
+        ),
+        jax.random.PRNGKey(99),
+        dtype=jnp.bfloat16,
+    )
+    x4k = jnp.asarray(rng.integers(0, 256, size=(1, 4096), dtype=np.int32))
+    y4k = jnp.asarray(rng.integers(0, 256, size=(1, 4096), dtype=np.int32))
+
+    @jax.jit
+    def _step_4k(p):
+        def _f(pr):
+            _, tot, main_l, aux = apply_jax_model("v2", pr, s4k, cfg4k, x4k, y4k, alpha=0.5, use_mtp=True)
+            return tot, (main_l, aux)
+        (tot_l, (ml, aux)), gr = jax.value_and_grad(_f, has_aux=True)(p)
+        return ml, tot_l, aux["all_expert_loads"], gr
+
+    ml_4k, tot_4k, loads_4k, gr_4k = _step_4k(p4k)
+    jax.block_until_ready(tot_4k)
+    all_finite = all(bool(jnp.all(jnp.isfinite(lf))) for lf in jax.tree_util.tree_leaves(gr_4k))
+    assert jnp.isfinite(ml_4k) and jnp.isfinite(tot_4k) and all_finite
+    assert tuple(loads_4k.shape) == (2, 8)
+    print(f"  JAX 2-Stage 4096B JIT Smoke: OK! (main={float(ml_4k):.4f}, tot={float(tot_4k):.4f}, loads_shape={tuple(loads_4k.shape)})")
     print("\nTÜM JAX PARİTE, STREAMING CACHE VE CHECKPOINT TESTLERİ BAŞARIYLA GEÇTİ!")
 
 
@@ -393,3 +526,4 @@ if __name__ == "__main__":
     test_full_model_parity()
     test_fold_and_checkpoint_roundtrip()
     test_v2_jax_streaming_cache()
+    test_grad_checkpoint_and_long_jax()

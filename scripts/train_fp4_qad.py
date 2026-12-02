@@ -70,6 +70,8 @@ def main():
             cfg["use_post_norm"] = True
         if "use_foldable_ffn" not in cfg and any(".ffn.w2." in k for k in ckpt["model"]):
             cfg["use_foldable_ffn"] = True
+        if "use_qk_norm" not in cfg and any(".q_norm." in k for k in ckpt["model"]):
+            cfg["use_qk_norm"] = True
     seq_len = cfg["seq_len"]
     data_path = ckpt.get("dataset", os.path.join(REPO_ROOT, "data", "tinystories_full_eos.bin"))
     if not os.path.isabs(data_path):

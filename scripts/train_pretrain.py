@@ -60,10 +60,19 @@ def parse_args():
     p.add_argument("--d-local", type=int, default=192)
     p.add_argument("--d-global", type=int, default=256)
     p.add_argument("--n-heads", type=int, default=4)
+    p.add_argument("--n-kv-heads", type=int, default=None, help="GQA KV kafa sayısı (None=MHA)")
     p.add_argument("--d-expert", type=int, default=512)
     p.add_argument("--num-experts", type=int, default=8)
     p.add_argument("--top-k", type=int, default=2)
     p.add_argument("--num-loops", type=int, default=2)
+    p.add_argument("--qk-norm", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--rope-theta", type=float, default=10000.0)
+    p.add_argument("--swa-window", type=int, default=32)
+    p.add_argument("--num-core-layers", type=int, default=1)
+    p.add_argument("--num-global-layers", type=int, default=2)
+    p.add_argument("--moe-bias-lr", type=float, default=5e-3)
+    p.add_argument("--moe-bias-cooldown", type=float, default=0.10)
+    p.add_argument("--grad-checkpoint", action=argparse.BooleanOptionalAction, default=False)
     a = p.parse_args()
     cfg = TrainConfig(
         backend=a.backend,
@@ -91,10 +100,19 @@ def parse_args():
         d_local=a.d_local,
         d_global=a.d_global,
         n_heads=a.n_heads,
+        n_kv_heads=a.n_kv_heads,
         d_expert=a.d_expert,
         num_experts=a.num_experts,
         top_k=a.top_k,
         num_loops=a.num_loops,
+        use_qk_norm=a.qk_norm,
+        rope_theta=a.rope_theta,
+        swa_window=a.swa_window,
+        num_core_layers=a.num_core_layers,
+        num_global_layers=a.num_global_layers,
+        moe_bias_lr=a.moe_bias_lr,
+        moe_bias_cooldown_frac=a.moe_bias_cooldown,
+        grad_checkpoint=a.grad_checkpoint,
     )
     train_src, val_src = None, None
     if a.hf_dataset:

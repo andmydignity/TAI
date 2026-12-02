@@ -3,6 +3,7 @@ from dataclasses import dataclass, asdict
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as torch_ckpt
 from .kernels import (
     triton_causal_ema_scan,
     triton_cosine_boundary_prob,
@@ -37,6 +38,7 @@ class TAISLMv2Config:
     d_local: int = 192
     d_global: int = 256
     n_heads: int = 4
+    n_kv_heads: int = None
     d_expert: int = 512
     num_experts: int = 8
     top_k: int = 2
@@ -51,6 +53,12 @@ class TAISLMv2Config:
     detach_moe_input: bool = False
     use_post_norm: bool = False
     use_foldable_ffn: bool = False
+    use_qk_norm: bool = False
+    rope_theta: float = 10000.0
+    swa_window: int = 32
+    num_core_layers: int = 1
+    num_global_layers: int = 2
+    grad_checkpoint: bool = False
 
     def __post_init__(self):
         if isinstance(self.target_ratios, str):
@@ -60,6 +68,20 @@ class TAISLMv2Config:
             self.target_ratios = tuple(float(r) for r in self.target_ratios)
         assert len(self.target_ratios) >= 1, "target_ratios en az 1 kademe içermeli"
         assert all(r > 1.0 for r in self.target_ratios), f"target_ratios > 1.0 olmalı: {self.target_ratios}"
+        if self.n_kv_heads is not None:
+            self.n_kv_heads = int(self.n_kv_heads)
+            assert self.n_kv_heads >= 1 and self.n_heads % self.n_kv_heads == 0, (
+                f"n_heads ({self.n_heads}) n_kv_heads ({self.n_kv_heads}) ile tam bölünmeli"
+            )
+        self.rope_theta = float(self.rope_theta)
+        self.swa_window = int(self.swa_window)
+        self.num_core_layers = int(self.num_core_layers)
+        self.num_global_layers = int(self.num_global_layers)
+        assert self.swa_window >= 1, "swa_window >= 1 olmalı"
+        assert self.num_core_layers >= 1, "num_core_layers >= 1 olmalı"
+        assert self.num_global_layers >= 2 and self.num_global_layers % 2 == 0, (
+            "num_global_layers >= 2 ve çift sayı olmalı"
+        )
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -123,7 +145,7 @@ class ChunkRouter(nn.Module):
 
 
 class GlobalBackbone(nn.Module):
-    """v2 Global Omurga (Pre-Norm + Plain 2L-FFN): Prelude (1. KV) -> 2-Tur Looped MoE Core (1xShortConv + Dar SWA, 0 Global KV) -> Postlude (2. KV)."""
+    """v2 Global Omurga (Pre-Norm + Plain 2L-FFN): Prelude (G/2 KV) -> Looped MoE Core(s) (1xShortConv + SWA, 0 Global KV) -> Postlude (G/2 KV)."""
     def __init__(
         self,
         d_global: int,
@@ -138,34 +160,68 @@ class GlobalBackbone(nn.Module):
         detach_moe_input: bool = False,
         use_post_norm: bool = False,
         foldable_ffn: bool = False,
+        n_kv_heads: int = None,
+        use_qk_norm: bool = False,
+        rope_theta: float = 10000.0,
+        swa_window: int = 32,
+        num_core_layers: int = 1,
+        num_global_layers: int = 2,
+        grad_checkpoint: bool = False,
     ):
         super().__init__()
         self.d_global = d_global
         self.num_loops = num_loops
-        self.prelude = GlobalSandwichBlock(
-            d_global, n_heads, d_ff=d_expert, max_seq=max_chunks,
-            use_post_norm=use_post_norm, foldable_ffn=foldable_ffn,
-        )
+        self.grad_checkpoint = bool(grad_checkpoint)
+        n_pre = max(1, int(num_global_layers) // 2)
+        n_post = max(1, int(num_global_layers) - n_pre)
+        swa_w = min(int(swa_window), max_chunks)
+
+        def _make_global():
+            return GlobalSandwichBlock(
+                d_global, n_heads, d_ff=d_expert, max_seq=max_chunks,
+                use_post_norm=use_post_norm, foldable_ffn=foldable_ffn,
+                n_kv_heads=n_kv_heads, use_qk_norm=use_qk_norm, rope_theta=rope_theta,
+            )
+
+        def _make_core():
+            return LoopedCoreBlock(
+                d_model=d_global,
+                n_heads=n_heads,
+                d_expert=d_expert,
+                num_experts=num_experts,
+                top_k=top_k,
+                max_patches=max_chunks,
+                swa_window=swa_w,
+                use_second_conv=use_second_conv,
+                use_cross_pass_gate=use_cross_pass_gate,
+                detach_moe_input=detach_moe_input,
+                use_post_norm=use_post_norm,
+                foldable_ffn=foldable_ffn,
+                n_kv_heads=n_kv_heads,
+                use_qk_norm=use_qk_norm,
+                rope_theta=rope_theta,
+            )
+
+        self.prelude = _make_global()
+        self.extra_preludes = nn.ModuleList([_make_global() for _ in range(n_pre - 1)])
         self.step_emb = nn.Embedding(num_loops, d_global)
-        self.core = LoopedCoreBlock(
-            d_model=d_global,
-            n_heads=n_heads,
-            d_expert=d_expert,
-            num_experts=num_experts,
-            top_k=top_k,
-            max_patches=max_chunks,
-            swa_window=min(32, max_chunks),
-            use_second_conv=use_second_conv,
-            use_cross_pass_gate=use_cross_pass_gate,
-            detach_moe_input=detach_moe_input,
-            use_post_norm=use_post_norm,
-            foldable_ffn=foldable_ffn,
-        )
-        self.postlude = GlobalSandwichBlock(
-            d_global, n_heads, d_ff=d_expert, max_seq=max_chunks,
-            use_post_norm=use_post_norm, foldable_ffn=foldable_ffn,
-        )
+        self.core = _make_core()
+        self.extra_cores = nn.ModuleList([_make_core() for _ in range(max(0, int(num_core_layers) - 1))])
+        self.postlude = _make_global()
+        self.extra_postludes = nn.ModuleList([_make_global() for _ in range(n_post - 1)])
         self.global_out_norm = RMSNorm(d_global)
+
+    @property
+    def all_preludes(self):
+        return [self.prelude, *self.extra_preludes]
+
+    @property
+    def all_cores(self):
+        return [self.core, *self.extra_cores]
+
+    @property
+    def all_postludes(self):
+        return [self.postlude, *self.extra_postludes]
 
     def forward(
         self,
@@ -173,81 +229,136 @@ class GlobalBackbone(nn.Module):
         valid_mask: torch.Tensor = None,
         return_loop_probs: bool = False,
     ):
-        g = self.prelude(z)
-        prev_state = None
-        prev_probs = None
+        use_ckpt = self.grad_checkpoint and self.training and torch.is_grad_enabled()
+        g = z
+        for blk in self.all_preludes:
+            g = torch_ckpt(blk, g, use_reentrant=False) if use_ckpt else blk(g)
+
+        cores = self.all_cores
+        prev_states = [None] * len(cores)
+        prev_probs_list = [None] * len(cores)
         loop_probs = []
         for t in range(self.num_loops):
             s_emb = self.step_emb.weight[t].view(1, 1, self.d_global)
-            g_in = g
-            g, cur_probs = self.core(
-                g, s_emb, prev_state=prev_state, prev_probs=prev_probs, valid_mask=valid_mask
-            )
-            prev_state = g_in
-            prev_probs = cur_probs
-            if return_loop_probs:
-                if valid_mask is not None:
-                    vm = valid_mask.float().unsqueeze(-1)
-                    mean_p = (cur_probs * vm).sum(dim=(0, 1)) / vm.sum().clamp(min=1.0)
+            for c_idx, core_blk in enumerate(cores):
+                g_in = g
+                if use_ckpt:
+                    g, cur_probs = torch_ckpt(
+                        lambda x_, se_, ps_, pp_, _b=core_blk: _b(
+                            x_, se_, prev_state=ps_, prev_probs=pp_, valid_mask=valid_mask
+                        ),
+                        g, s_emb, prev_states[c_idx], prev_probs_list[c_idx],
+                        use_reentrant=False,
+                    )
                 else:
-                    mean_p = cur_probs.mean(dim=(0, 1))
-                loop_probs.append(mean_p.cpu())
+                    g, cur_probs = core_blk(
+                        g, s_emb, prev_state=prev_states[c_idx], prev_probs=prev_probs_list[c_idx], valid_mask=valid_mask
+                    )
+                prev_states[c_idx] = g_in
+                prev_probs_list[c_idx] = cur_probs
+                if return_loop_probs and c_idx == 0:
+                    if valid_mask is not None:
+                        vm = valid_mask.float().unsqueeze(-1)
+                        mean_p = (cur_probs * vm).sum(dim=(0, 1)) / vm.sum().clamp(min=1.0)
+                    else:
+                        mean_p = cur_probs.mean(dim=(0, 1))
+                    loop_probs.append(mean_p.cpu())
 
-        g = self.global_out_norm(self.postlude(g))
+        for blk in self.all_postludes:
+            g = torch_ckpt(blk, g, use_reentrant=False) if use_ckpt else blk(g)
+        g = self.global_out_norm(g)
         zero_ratio = z.new_zeros((), dtype=torch.float32)
         return g, zero_ratio, loop_probs
 
     @torch.no_grad()
     def prefill_stream(self, z: torch.Tensor, max_cache_len: int = None):
         g, pre_kv = self.prelude.prefill_with_cache(z, max_cache_len=max_cache_len)
-        prev_state = None
-        prev_probs = None
+        extra_pre_kvs = []
+        for blk in self.extra_preludes:
+            g, ekv = blk.prefill_with_cache(g, max_cache_len=max_cache_len)
+            extra_pre_kvs.append(ekv)
+
+        cores = self.all_cores
+        n_cores = len(cores)
+        prev_states = [None] * n_cores
+        prev_probs_list = [None] * n_cores
         loop_caches = []
         for t in range(self.num_loops):
             s_emb = self.step_emb.weight[t].view(1, 1, self.d_global)
-            g_in = g
-            g, cur_probs, l_cache = self.core.prefill_with_cache(
-                g, s_emb, prev_state=prev_state, prev_probs=prev_probs
-            )
-            loop_caches.append(l_cache)
-            prev_state = g_in
-            prev_probs = cur_probs
+            for c_idx, core_blk in enumerate(cores):
+                g_in = g
+                g, cur_probs, l_cache = core_blk.prefill_with_cache(
+                    g, s_emb, prev_state=prev_states[c_idx], prev_probs=prev_probs_list[c_idx]
+                )
+                loop_caches.append(l_cache)
+                prev_states[c_idx] = g_in
+                prev_probs_list[c_idx] = cur_probs
+
         g, post_kv = self.postlude.prefill_with_cache(g, max_cache_len=max_cache_len)
+        extra_post_kvs = []
+        for blk in self.extra_postludes:
+            g, ekv = blk.prefill_with_cache(g, max_cache_len=max_cache_len)
+            extra_post_kvs.append(ekv)
         g = self.global_out_norm(g)
-        return g, {"prelude": pre_kv, "loops": loop_caches, "postlude": post_kv}
+        cache = {"prelude": pre_kv, "loops": loop_caches, "postlude": post_kv}
+        if extra_pre_kvs:
+            cache["extra_preludes"] = extra_pre_kvs
+        if extra_post_kvs:
+            cache["extra_postludes"] = extra_post_kvs
+        return g, cache
 
     @torch.no_grad()
     def step_stream(self, z_step: torch.Tensor, cache: dict) -> torch.Tensor:
         g = self.prelude.step_with_cache(z_step, cache["prelude"])
-        prev_state = None
-        prev_probs = None
+        for i, blk in enumerate(self.extra_preludes):
+            g = blk.step_with_cache(g, cache["extra_preludes"][i])
+
+        cores = self.all_cores
+        n_cores = len(cores)
+        prev_states = [None] * n_cores
+        prev_probs_list = [None] * n_cores
         for t in range(self.num_loops):
             s_emb = self.step_emb.weight[t].view(1, 1, self.d_global)
-            g_in = g
-            g, cur_probs = self.core.step_with_cache(
-                g, s_emb, cache["loops"][t], prev_state=prev_state, prev_probs=prev_probs
-            )
-            prev_state = g_in
-            prev_probs = cur_probs
-        g = self.global_out_norm(self.postlude.step_with_cache(g, cache["postlude"]))
-        return g
+            for c_idx, core_blk in enumerate(cores):
+                g_in = g
+                l_idx = t * n_cores + c_idx
+                g, cur_probs = core_blk.step_with_cache(
+                    g, s_emb, cache["loops"][l_idx], prev_state=prev_states[c_idx], prev_probs=prev_probs_list[c_idx]
+                )
+                prev_states[c_idx] = g_in
+                prev_probs_list[c_idx] = cur_probs
+
+        g = self.postlude.step_with_cache(g, cache["postlude"])
+        for i, blk in enumerate(self.extra_postludes):
+            g = blk.step_with_cache(g, cache["extra_postludes"][i])
+        return self.global_out_norm(g)
 
     @torch.no_grad()
     def step_stream_static(self, z_step: torch.Tensor, cache: dict) -> torch.Tensor:
         """CUDA Graph uyumlu sıfır host-sync sabit-şekilli global adım."""
         g = self.prelude.step_with_cache_static(z_step, cache["prelude"])
-        prev_state = None
-        prev_probs = None
+        for i, blk in enumerate(self.extra_preludes):
+            g = blk.step_with_cache_static(g, cache["extra_preludes"][i])
+
+        cores = self.all_cores
+        n_cores = len(cores)
+        prev_states = [None] * n_cores
+        prev_probs_list = [None] * n_cores
         for t in range(self.num_loops):
             s_emb = self.step_emb.weight[t].view(1, 1, self.d_global)
-            g_in = g
-            g, cur_probs = self.core.step_with_cache_static(
-                g, s_emb, cache["loops"][t], prev_state=prev_state, prev_probs=prev_probs
-            )
-            prev_state = g_in
-            prev_probs = cur_probs
-        g = self.global_out_norm(self.postlude.step_with_cache_static(g, cache["postlude"]))
-        return g
+            for c_idx, core_blk in enumerate(cores):
+                g_in = g
+                l_idx = t * n_cores + c_idx
+                g, cur_probs = core_blk.step_with_cache_static(
+                    g, s_emb, cache["loops"][l_idx], prev_state=prev_states[c_idx], prev_probs=prev_probs_list[c_idx]
+                )
+                prev_states[c_idx] = g_in
+                prev_probs_list[c_idx] = cur_probs
+
+        g = self.postlude.step_with_cache_static(g, cache["postlude"])
+        for i, blk in enumerate(self.extra_postludes):
+            g = blk.step_with_cache_static(g, cache["extra_postludes"][i])
+        return self.global_out_norm(g)
 
 
 class HNetStage(nn.Module):
@@ -266,12 +377,14 @@ class HNetStage(nn.Module):
         local_layers: int,
         inner_module: nn.Module,
         foldable_ffn: bool = False,
+        grad_checkpoint: bool = False,
     ):
         super().__init__()
         self.d_in = d_in
         self.d_inner = d_inner
         self.max_in_len = max_in_len
         self.target_ratio = float(target_ratio)
+        self.grad_checkpoint = bool(grad_checkpoint)
         self.m_cap = compute_m_cap(max_in_len, target_ratio, cap_factor=cap_factor, align=64)
 
         self.enc_blocks = nn.ModuleList([LocalConvBlock(d_in, kernel_size=7, foldable_ffn=foldable_ffn) for _ in range(local_layers)])
@@ -304,11 +417,12 @@ class HNetStage(nn.Module):
         return_chunk_info: bool = False,
     ):
         B, L, _ = x.shape
+        use_ckpt = self.grad_checkpoint and self.training and torch.is_grad_enabled()
 
         # 1) Lokal nedensel konvolüsyon kodlayıcı
         h = x
         for blk in self.enc_blocks:
-            h = blk(h)
+            h = torch_ckpt(blk, h, use_reentrant=False) if use_ckpt else blk(h)
 
         # 2) Kosinüs sınır tahmini
         p, b = self.chunk_router(h)
@@ -352,7 +466,7 @@ class HNetStage(nn.Module):
         # 6) Lokal nedensel konvolüsyon çözücü
         dec_h = dec_in
         for blk in self.dec_blocks:
-            dec_h = blk(dec_h)
+            dec_h = torch_ckpt(blk, dec_h, use_reentrant=False) if use_ckpt else blk(dec_h)
 
         # 7) H-Net ratio_loss (gerçek sınır oranı F vs yumuşak olasılık G)
         N = self.target_ratio
@@ -484,6 +598,7 @@ class TAISLMv2(nn.Module):
         d_local: int = None,
         d_global: int = None,
         n_heads: int = None,
+        n_kv_heads: int = None,
         d_expert: int = None,
         num_experts: int = None,
         top_k: int = None,
@@ -498,6 +613,12 @@ class TAISLMv2(nn.Module):
         detach_moe_input: bool = None,
         use_post_norm: bool = None,
         use_foldable_ffn: bool = None,
+        use_qk_norm: bool = None,
+        rope_theta: float = None,
+        swa_window: int = None,
+        num_core_layers: int = None,
+        num_global_layers: int = None,
+        grad_checkpoint: bool = None,
     ):
         super().__init__()
         if isinstance(config, TAISLMv2Config):
@@ -516,6 +637,7 @@ class TAISLMv2(nn.Module):
             d_local=d_local,
             d_global=d_global,
             n_heads=n_heads,
+            n_kv_heads=n_kv_heads,
             d_expert=d_expert,
             num_experts=num_experts,
             top_k=top_k,
@@ -530,6 +652,12 @@ class TAISLMv2(nn.Module):
             detach_moe_input=detach_moe_input,
             use_post_norm=use_post_norm,
             use_foldable_ffn=use_foldable_ffn,
+            use_qk_norm=use_qk_norm,
+            rope_theta=rope_theta,
+            swa_window=swa_window,
+            num_core_layers=num_core_layers,
+            num_global_layers=num_global_layers,
+            grad_checkpoint=grad_checkpoint,
         )
         for k, v in overrides.items():
             if v is not None:
@@ -573,6 +701,13 @@ class TAISLMv2(nn.Module):
             detach_moe_input=cfg.detach_moe_input,
             use_post_norm=cfg.use_post_norm,
             foldable_ffn=cfg.use_foldable_ffn,
+            n_kv_heads=cfg.n_kv_heads,
+            use_qk_norm=cfg.use_qk_norm,
+            rope_theta=cfg.rope_theta,
+            swa_window=cfg.swa_window,
+            num_core_layers=cfg.num_core_layers,
+            num_global_layers=cfg.num_global_layers,
+            grad_checkpoint=cfg.grad_checkpoint,
         )
 
         # İçten dışa rekürsif HNetStage sarımı
@@ -588,6 +723,7 @@ class TAISLMv2(nn.Module):
                 local_layers=cfg.local_layers,
                 inner_module=inner,
                 foldable_ffn=cfg.use_foldable_ffn,
+                grad_checkpoint=cfg.grad_checkpoint,
             )
             built_stages.append(st)
             inner = st
@@ -627,8 +763,20 @@ class TAISLMv2(nn.Module):
         return self.backbone.core
 
     @property
+    def cores(self):
+        return self.backbone.all_cores
+
+    @property
     def stages(self):
         return self._stages_ordered
+
+    def set_grad_checkpoint(self, enabled: bool):
+        flag = bool(enabled)
+        if getattr(self, "config", None) is not None:
+            self.config.grad_checkpoint = flag
+        self.backbone.grad_checkpoint = flag
+        for st in self._stages_ordered:
+            st.grad_checkpoint = flag
 
     def set_fold_anneal(self, alpha: float):
         for m in self.modules():
@@ -637,7 +785,8 @@ class TAISLMv2(nn.Module):
                 m.anneal_t.fill_(alpha)
 
     def set_dual_stream(self, enabled: bool):
-        self.backbone.core.moe.use_dual_stream = enabled
+        for c in self.backbone.all_cores:
+            c.moe.use_dual_stream = enabled
 
     def fold_all(self):
         for m in self.modules():
@@ -655,7 +804,12 @@ class TAISLMv2(nn.Module):
                 m._invalidate_caches()
 
     def update_moe_biases(self):
-        self.backbone.core.moe.update_load_balance_bias()
+        for c in self.backbone.all_cores:
+            c.moe.update_load_balance_bias()
+
+    def set_moe_bias_lr(self, lr: float):
+        for c in self.backbone.all_cores:
+            c.moe.set_bias_lr(lr)
 
     def forward(
         self,
@@ -834,96 +988,164 @@ class TAISLMv2(nn.Module):
             return idx
 
         cur = idx[:, -self.seq_len:]
-        use_cg = bool(cuda_graph and idx.is_cuda and len(self.stages) == 1 and max_new_bytes >= 16)
-        max_cache_chunks = max(self.stage.m_cap, cur.size(1) + max_new_bytes + 16) if use_cg else None
+        stages = self.stages
+        n_stages = len(stages)
+        use_cg = bool(cuda_graph and idx.is_cuda and n_stages >= 1 and max_new_bytes >= 16)
+        max_cache_chunks = max(stages[-1].m_cap, cur.size(1) + max_new_bytes + 16) if use_cg else None
         logits, cache = self.prefill_stream(cur, max_cache_chunks=max_cache_chunks)
         pre_tot = cache["total_steps"]
         pre_bnd = cache["boundary_steps"]
+
+        def _collect_stage_bnds(c_dict):
+            res = []
+            cur_c = c_dict
+            for _ in range(n_stages):
+                res.append(int(cur_c["boundary_steps"]))
+                cur_c = cur_c.get("inner", {})
+            return res
+
+        pre_stage_bnds = _collect_stage_bnds(cache)
 
         gen_tokens = []
         next_b = self._sample_from_logits(logits[:, -1, :], temperature, top_k)
         gen_tokens.append(next_b)
 
+        extra_stage_bnds = None
         if use_cg and max_new_bytes > 1:
-            stage = self.stage
             dev = idx.device
             dt = logits.dtype
+            stage_caches = []
+            c_ptr = cache
+            for _ in range(n_stages):
+                stage_caches.append(c_ptr)
+                c_ptr = c_ptr["inner"]
+            backbone_cache = c_ptr
+
             static_tok = next_b.clone()
-            static_h = torch.empty((1, 1, self.d_local), device=dev, dtype=dt)
-            static_p_t = torch.empty((1, 1), device=dev, dtype=torch.float32)
-            static_is_bnd = torch.empty((1, 1), device=dev, dtype=torch.bool)
+            static_hs = [torch.empty((1, 1, st.d_in), device=dev, dtype=dt) for st in stages]
+            static_ps = [torch.empty((1, 1), device=dev, dtype=torch.float32) for _ in stages]
+            static_is_bnds = [torch.empty((1, 1), device=dev, dtype=torch.bool) for _ in stages]
             static_logits = torch.empty((1, 1, self.vocab_size), device=dev, dtype=dt)
 
-            def _enc_step():
-                h = self.byte_emb(static_tok)
-                enc_hists = cache["enc_hists"]
-                for i, blk in enumerate(stage.enc_blocks):
-                    h = blk.step_with_state_inplace(h, enc_hists[i])
-                q = F.normalize(stage.chunk_router.w_q(h).float(), dim=-1, eps=1e-6)
-                k = F.normalize(stage.chunk_router.w_k(h).float(), dim=-1, eps=1e-6)
-                cos_sim = (q * cache["prev_k"]).sum(dim=-1)
-                p_t = (0.5 * (1.0 - cos_sim)).clamp(0.0, 1.0)
-                cache["prev_k"].copy_(k)
-                static_h.copy_(h)
-                static_p_t.copy_(p_t)
-                static_is_bnd.copy_(p_t >= 0.5)
+            def _make_enc_fn(s_idx: int):
+                st = stages[s_idx]
+                sc = stage_caches[s_idx]
+                s_h = static_hs[s_idx]
+                s_p = static_ps[s_idx]
+                s_b = static_is_bnds[s_idx]
 
-            def _inner_step():
-                z_step = stage.enc_to_inner(static_h)
-                o_new = self.backbone.step_stream_static(z_step, cache["inner"])
-                w_p = static_p_t.unsqueeze(-1)
-                new_sm = w_p * o_new.float() + (1.0 - w_p) * cache["o_smooth"]
-                cache["o_smooth"].copy_(new_sm)
-                cache["o_up_proj"].copy_(stage.inner_to_dec(new_sm.to(dt)))
+                def _fn():
+                    if s_idx == 0:
+                        h = self.byte_emb(static_tok)
+                    else:
+                        h = stages[s_idx - 1].enc_to_inner(static_hs[s_idx - 1])
+                    enc_hists = sc["enc_hists"]
+                    for i, blk in enumerate(st.enc_blocks):
+                        h = blk.step_with_state_inplace(h, enc_hists[i])
+                    q = F.normalize(st.chunk_router.w_q(h).float(), dim=-1, eps=1e-6)
+                    k = F.normalize(st.chunk_router.w_k(h).float(), dim=-1, eps=1e-6)
+                    cos_sim = (q * sc["prev_k"]).sum(dim=-1)
+                    p_t = (0.5 * (1.0 - cos_sim)).clamp(0.0, 1.0)
+                    sc["prev_k"].copy_(k)
+                    s_h.copy_(h)
+                    s_p.copy_(p_t)
+                    s_b.copy_(p_t >= 0.5)
 
-            def _dec_step():
-                dec_h = stage.enc_res(static_h) + cache["o_up_proj"]
-                dec_hists = cache["dec_hists"]
-                for i, blk in enumerate(stage.dec_blocks):
-                    dec_h = blk.step_with_state_inplace(dec_h, dec_hists[i])
-                static_logits.copy_(self.lm_head(self.out_norm(dec_h)))
+                return _fn
+
+            def _backbone_fn():
+                last_st = stages[-1]
+                last_sc = stage_caches[-1]
+                z_step = last_st.enc_to_inner(static_hs[-1])
+                o_new = self.backbone.step_stream_static(z_step, backbone_cache)
+                w_p = static_ps[-1].unsqueeze(-1)
+                new_sm = w_p * o_new.float() + (1.0 - w_p) * last_sc["o_smooth"]
+                last_sc["o_smooth"].copy_(new_sm)
+                last_sc["o_up_proj"].copy_(last_st.inner_to_dec(new_sm.to(dt)))
+
+            def _make_dec_fn(s_idx: int):
+                st = stages[s_idx]
+                sc = stage_caches[s_idx]
+                s_h = static_hs[s_idx]
+
+                def _fn():
+                    dec_h = st.enc_res(s_h) + sc["o_up_proj"]
+                    dec_hists = sc["dec_hists"]
+                    for i, blk in enumerate(st.dec_blocks):
+                        dec_h = blk.step_with_state_inplace(dec_h, dec_hists[i])
+                    if s_idx == 0:
+                        static_logits.copy_(self.lm_head(self.out_norm(dec_h)))
+                    else:
+                        prev_st = stages[s_idx - 1]
+                        prev_sc = stage_caches[s_idx - 1]
+                        w_p = static_ps[s_idx - 1].unsqueeze(-1)
+                        new_sm = w_p * dec_h.float() + (1.0 - w_p) * prev_sc["o_smooth"]
+                        prev_sc["o_smooth"].copy_(new_sm)
+                        prev_sc["o_up_proj"].copy_(prev_st.inner_to_dec(new_sm.to(dt)))
+
+                return _fn
+
+            enc_fns = [_make_enc_fn(s_idx) for s_idx in range(n_stages)]
+            dec_fns = [_make_dec_fn(s_idx) for s_idx in range(n_stages)]
 
             saved = self._snapshot_cache(cache)
             cg_stream = torch.cuda.Stream(device=dev)
             cg_stream.wait_stream(torch.cuda.current_stream(dev))
             with torch.cuda.stream(cg_stream):
                 for _ in range(2):
-                    _enc_step()
-                    _inner_step()
-                    _dec_step()
+                    for fn in enc_fns:
+                        fn()
+                    _backbone_fn()
+                    for fn in reversed(dec_fns):
+                        fn()
             torch.cuda.current_stream(dev).wait_stream(cg_stream)
             torch.cuda.synchronize(dev)
 
-            g_enc = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g_enc, stream=cg_stream):
-                _enc_step()
-            g_inner = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g_inner, stream=cg_stream):
-                _inner_step()
-            g_dec = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g_dec, stream=cg_stream):
-                _dec_step()
+            g_encs = []
+            for fn in enc_fns:
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, stream=cg_stream):
+                    fn()
+                g_encs.append(g)
+            g_backbone = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_backbone, stream=cg_stream):
+                _backbone_fn()
+            g_decs = []
+            for fn in dec_fns:
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, stream=cg_stream):
+                    fn()
+                g_decs.append(g)
             torch.cuda.synchronize(dev)
 
             self._restore_cache(cache, saved)
             del saved
 
-            bnd_dec = 0
+            bnd_counts = [0] * n_stages
+
+            def _run_stage(s_idx: int):
+                g_encs[s_idx].replay()
+                if bool(static_is_bnds[s_idx].item()):
+                    bnd_counts[s_idx] += 1
+                    if s_idx + 1 < n_stages:
+                        _run_stage(s_idx + 1)
+                    else:
+                        g_backbone.replay()
+                g_decs[s_idx].replay()
+
             for _ in range(max_new_bytes - 1):
                 static_tok.copy_(next_b)
-                g_enc.replay()
-                if bool(static_is_bnd.item()):
-                    g_inner.replay()
-                    bnd_dec += 1
-                g_dec.replay()
+                _run_stage(0)
                 next_b = self._sample_from_logits(static_logits[:, -1, :], temperature, top_k)
                 gen_tokens.append(next_b)
 
+            bnd_dec = bnd_counts[0]
+            extra_stage_bnds = bnd_counts
             tot = pre_tot + (max_new_bytes - 1)
             bnd = pre_bnd + bnd_dec
             dec_tot = max_new_bytes - 1
             dec_bnd = bnd_dec
-            del g_enc, g_inner, g_dec
+            del g_encs, g_backbone, g_decs
         else:
             for _ in range(max_new_bytes - 1):
                 step_logits = self.decode_step(next_b, cache)
@@ -933,6 +1155,8 @@ class TAISLMv2(nn.Module):
             bnd = cache["boundary_steps"]
             dec_tot = tot - pre_tot
             dec_bnd = bnd - pre_bnd
+            end_stage_bnds = _collect_stage_bnds(cache)
+            extra_stage_bnds = [e - p for e, p in zip(end_stage_bnds, pre_stage_bnds)]
 
         out = torch.cat([idx] + gen_tokens, dim=1)
         if return_stats:
@@ -945,6 +1169,8 @@ class TAISLMv2(nn.Module):
                 "decode_boundary_bytes": dec_bnd,
                 "decode_skip_rate": 1.0 - (dec_bnd / max(1, dec_tot)),
             }
+            if extra_stage_bnds is not None:
+                stats["stage_decode_boundaries"] = extra_stage_bnds
             return out, stats
         return out
 

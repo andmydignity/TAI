@@ -56,10 +56,19 @@ class TrainConfig:
     d_local: int = 192
     d_global: int = 256
     n_heads: int = 4
+    n_kv_heads: Optional[int] = None
     d_expert: int = 512
     num_experts: int = 8
     top_k: int = 2
     num_loops: int = 2
+    use_qk_norm: bool = False
+    rope_theta: float = 10000.0
+    swa_window: int = 32
+    num_core_layers: int = 1
+    num_global_layers: int = 2
+    moe_bias_lr: float = 5e-3
+    moe_bias_cooldown_frac: float = 0.10
+    grad_checkpoint: bool = False
 
 
 def resolve_backend(backend: str = "auto") -> str:
@@ -119,6 +128,21 @@ def _compute_lr_scale(
     return lr_scale
 
 
+def _compute_moe_bias_lr(step: int, max_steps: int, base_lr: float, cooldown_frac: float) -> float:
+    """Son `%cooldown_frac` adımda MoE bias_lr'yi doğrusal olarak 0.0'a soğutur."""
+    if base_lr <= 0.0:
+        return 0.0
+    frac = max(0.0, min(1.0, float(cooldown_frac)))
+    if frac == 0.0:
+        return float(base_lr)
+    cool_start = int(max_steps * (1.0 - frac))
+    if step <= cool_start:
+        return float(base_lr)
+    denom = max(1, max_steps - cool_start)
+    rem = max(0.0, float(max_steps - step) / float(denom))
+    return float(base_lr) * rem
+
+
 def _resolve_sources(
     tcfg: TrainConfig,
     train_source: Optional[ByteSource],
@@ -168,6 +192,7 @@ def train_torch(
             d_local=tcfg.d_local,
             d_global=tcfg.d_global,
             n_heads=tcfg.n_heads,
+            n_kv_heads=tcfg.n_kv_heads,
             d_expert=tcfg.d_expert,
             num_experts=tcfg.num_experts,
             top_k=tcfg.top_k,
@@ -178,6 +203,12 @@ def train_torch(
             chunk_mtp_bytes=tcfg.chunk_mtp_bytes,
             use_post_norm=tcfg.post_norm,
             use_foldable_ffn=tcfg.fold,
+            use_qk_norm=tcfg.use_qk_norm,
+            rope_theta=tcfg.rope_theta,
+            swa_window=tcfg.swa_window,
+            num_core_layers=tcfg.num_core_layers,
+            num_global_layers=tcfg.num_global_layers,
+            grad_checkpoint=tcfg.grad_checkpoint,
         )
     else:
         cfg = TAISLMConfig(
@@ -217,7 +248,11 @@ def train_torch(
         norm_tag = "SandwichNorm" if cfg.use_post_norm else "PreNorm"
         ffn_tag = "3->2 Fold" if cfg.use_foldable_ffn else "2L-FFN"
         mtp_tag = "Byte-MTP" if cfg.mtp_depth > 1 else "NoByteMTP"
-        print(f"Model        : TAI-SLM v2 (H-Net ratios={cfg.target_ratios}, M_cap={caps}, {seq_len}B ctx, T={cfg.num_loops} Loop, {conv_tag}ShortConv+SWA, {cfg.num_experts}E Top-{cfg.top_k}, {mtp_tag}{cmtp_hdr}, {norm_tag}, {ffn_tag})")
+        gqa_tag = f"GQA {cfg.n_heads}:{cfg.n_kv_heads}" if (cfg.n_kv_heads is not None and cfg.n_kv_heads != cfg.n_heads) else f"MHA {cfg.n_heads}"
+        qk_tag = ", QK-Norm" if cfg.use_qk_norm else ""
+        depth_tag = f", {cfg.num_core_layers}xCore/{cfg.num_global_layers}xGlob" if (cfg.num_core_layers != 1 or cfg.num_global_layers != 2) else ""
+        ckpt_tag = ", GradCkpt" if cfg.grad_checkpoint else ""
+        print(f"Model        : TAI-SLM v2 (H-Net ratios={cfg.target_ratios}, M_cap={caps}, {seq_len}B ctx, T={cfg.num_loops} Loop, {conv_tag}ShortConv+SWA-{cfg.swa_window}, {gqa_tag}{qk_tag}{depth_tag}, {cfg.num_experts}E Top-{cfg.top_k}, {mtp_tag}{cmtp_hdr}, {norm_tag}, {ffn_tag}{ckpt_tag})")
     else:
         print(f"Model        : TAI-SLM v1.1 ({tcfg.patch_size}B BLT, {seq_len}B ctx, T={cfg.num_loops} Loop, 2xShortConv+SWA, {cfg.num_experts}E Top-{cfg.top_k}, Byte-MTP)")
     print(f"Eğitim Param : {params_before / 1e6:.2f}M (Muon: {n_muon/1e6:.2f}M @ 4B/p | AdamW: {n_adam/1e6:.2f}M @ 8B/p) | BF16: {mb_before:.2f} MB")
@@ -363,6 +398,9 @@ def train_torch(
                 is_folded, fold_step, tcfg.fold_warmup,
             )
             opt.set_lr_scale(lr_scale)
+            model.set_moe_bias_lr(
+                _compute_moe_bias_lr(step, max_steps, tcfg.moe_bias_lr, tcfg.moe_bias_cooldown_frac)
+            )
 
             if step > 4 and not interval_active:
                 if device.type == "cuda":
@@ -428,8 +466,9 @@ def train_torch(
                             static_xb.copy_(xb, non_blocking=True)
                             static_yb.copy_(yb, non_blocking=True)
                             graph_micro.replay()
-                        if hasattr(model, "core") and hasattr(model.core, "moe") and model.core.moe._accum_steps > 0:
-                            model.core.moe._accum_steps *= grad_accum
+                        for c_blk in (model.cores if is_v2 else [model.core]):
+                            if hasattr(c_blk, "moe") and c_blk.moe._accum_steps > 0:
+                                c_blk.moe._accum_steps *= grad_accum
                         graph_opt = torch.cuda.CUDAGraph()
                         with torch.cuda.graph(graph_opt, stream=graph_stream):
                             run_opt_step()
@@ -595,6 +634,7 @@ def train_jax(
             d_local=tcfg.d_local,
             d_global=tcfg.d_global,
             n_heads=tcfg.n_heads,
+            n_kv_heads=tcfg.n_kv_heads,
             d_expert=tcfg.d_expert,
             num_experts=tcfg.num_experts,
             top_k=tcfg.top_k,
@@ -605,6 +645,12 @@ def train_jax(
             chunk_mtp_bytes=tcfg.chunk_mtp_bytes,
             use_post_norm=tcfg.post_norm,
             use_foldable_ffn=tcfg.fold,
+            use_qk_norm=tcfg.use_qk_norm,
+            rope_theta=tcfg.rope_theta,
+            swa_window=tcfg.swa_window,
+            num_core_layers=tcfg.num_core_layers,
+            num_global_layers=tcfg.num_global_layers,
+            grad_checkpoint=tcfg.grad_checkpoint,
         )
     else:
         cfg_in = JaxV1Config(
@@ -647,7 +693,11 @@ def train_jax(
         norm_tag = "SandwichNorm" if cfg.use_post_norm else "PreNorm"
         ffn_tag = "3->2 Fold" if cfg.use_foldable_ffn else "2L-FFN"
         mtp_tag = "Byte-MTP" if cfg.mtp_depth > 1 else "NoByteMTP"
-        print(f"Model        : TAI-SLM v2 JAX (H-Net ratios={cfg.target_ratios}, M_cap={caps}, seq={seq_len}, T={cfg.num_loops} Loop, {conv_tag}ShortConv+SWA, {cfg.num_experts}E Top-{cfg.top_k}, {mtp_tag}{cmtp_hdr}, {norm_tag}, {ffn_tag})")
+        gqa_tag = f"GQA {cfg.n_heads}:{cfg.n_kv_heads}" if (cfg.n_kv_heads is not None and cfg.n_kv_heads != cfg.n_heads) else f"MHA {cfg.n_heads}"
+        qk_tag = ", QK-Norm" if cfg.use_qk_norm else ""
+        depth_tag = f", {cfg.num_core_layers}xCore/{cfg.num_global_layers}xGlob" if (cfg.num_core_layers != 1 or cfg.num_global_layers != 2) else ""
+        ckpt_tag = ", GradCkpt" if cfg.grad_checkpoint else ""
+        print(f"Model        : TAI-SLM v2 JAX (H-Net ratios={cfg.target_ratios}, M_cap={caps}, seq={seq_len}, T={cfg.num_loops} Loop, {conv_tag}ShortConv+SWA-{cfg.swa_window}, {gqa_tag}{qk_tag}{depth_tag}, {cfg.num_experts}E Top-{cfg.top_k}, {mtp_tag}{cmtp_hdr}, {norm_tag}, {ffn_tag}{ckpt_tag})")
     else:
         print(f"Model        : TAI-SLM v1.1 JAX ({cfg.patch_size}B BLT, seq={seq_len}, T={cfg.num_loops} Loop, {cfg.num_experts}E Top-{cfg.top_k})")
     print(f"Eğitim Param : {params_before/1e6:.2f}M (Muon: {n_muon/1e6:.2f}M @ 4B/p | AdamW: {n_adam/1e6:.2f}M @ 8B/p) | BF16: {mb_before:.2f} MB")
@@ -657,7 +707,7 @@ def train_jax(
     print("-" * 98, flush=True)
 
     @jax.jit
-    def jit_train_step(p, s, o, xb, yb, alpha, lr_scale, step_key):
+    def jit_train_step(p, s, o, xb, yb, alpha, lr_scale, bias_lr, step_key):
         def _micro_loss(pr, x_m, y_m):
             _, total_loss, main_loss, aux = apply_jax_model(
                 tcfg.model, pr, s, cfg, x_m, targets=y_m, alpha=alpha,
@@ -665,35 +715,51 @@ def train_jax(
             )
             return total_loss, (main_loss, aux)
 
+        n_cores = cfg.num_core_layers if is_v2 else 1
         if grad_accum == 1:
             (_, (main_loss, aux)), grads = jax.value_and_grad(_micro_loss, has_aux=True)(p, xb, yb)
         else:
             init_grads = jax.tree_util.tree_map(jnp.zeros_like, p)
             init_ml = jnp.asarray(0.0, dtype=jnp.float32)
             init_load = jnp.zeros((cfg.num_experts,), dtype=jnp.float32)
+            init_all_loads = jnp.zeros((n_cores, cfg.num_experts), dtype=jnp.float32)
 
             def _accum_body(carry, micro_xy):
-                g_acc, ml_acc, load_acc = carry
+                g_acc, ml_acc, load_acc, all_loads_acc = carry
                 xm, ym = micro_xy
                 (_, (ml, aux_m)), gm = jax.value_and_grad(_micro_loss, has_aux=True)(p, xm, ym)
                 g_acc = jax.tree_util.tree_map(lambda a, b: a + b, g_acc, gm)
-                return (g_acc, ml_acc + ml, load_acc + aux_m["avg_expert_load"]), aux_m
+                m_all_loads = aux_m.get("all_expert_loads", aux_m["avg_expert_load"][None, :])
+                return (
+                    g_acc,
+                    ml_acc + ml,
+                    load_acc + aux_m["avg_expert_load"],
+                    all_loads_acc + m_all_loads,
+                ), aux_m
 
-            (grads_sum, ml_sum, load_sum), aux_all = jax.lax.scan(
-                _accum_body, (init_grads, init_ml, init_load), (xb, yb)
+            (grads_sum, ml_sum, load_sum, all_loads_sum), aux_all = jax.lax.scan(
+                _accum_body, (init_grads, init_ml, init_load, init_all_loads), (xb, yb)
             )
             inv_ga = jnp.asarray(1.0 / float(grad_accum), dtype=jnp.float32)
             grads = jax.tree_util.tree_map(lambda g: (g.astype(jnp.float32) * inv_ga).astype(g.dtype), grads_sum)
             main_loss = ml_sum * inv_ga
             aux = jax.tree_util.tree_map(lambda a: a[-1], aux_all)
             aux["avg_expert_load"] = load_sum * inv_ga
+            aux["all_expert_loads"] = all_loads_sum * inv_ga
 
         new_p, new_o = muon_hybrid_step(
             p, grads, o, lr_scale=lr_scale, key=step_key,
             lr=tcfg.muon_lr, momentum=0.95, adam_lr=tcfg.max_lr, adam_betas=(0.9, 0.95),
             weight_decay=tcfg.weight_decay, use_sr=True, grad_clip=1.0,
         )
-        new_s = update_moe_biases_jax(tcfg.model, s, aux["avg_expert_load"], cfg, bias_lr=5e-3)
+        new_s = update_moe_biases_jax(
+            tcfg.model,
+            s,
+            aux["avg_expert_load"],
+            cfg,
+            bias_lr=bias_lr,
+            all_loads=aux.get("all_expert_loads"),
+        )
         return new_p, new_s, new_o, main_loss, aux
 
     @jax.jit
@@ -771,6 +837,9 @@ def train_jax(
                 step, max_steps, warmup_steps, tcfg.min_lr, tcfg.max_lr,
                 is_folded, fold_step, tcfg.fold_warmup,
             )
+            bias_lr = _compute_moe_bias_lr(
+                step, max_steps, tcfg.moe_bias_lr, tcfg.moe_bias_cooldown_frac
+            )
 
             xb, yb = prefetcher.next()
             key, step_key = jax.random.split(key)
@@ -783,6 +852,7 @@ def train_jax(
                 params, state, opt_state, xb, yb,
                 jnp.asarray(alpha, dtype=jnp.float32),
                 jnp.asarray(lr_scale, dtype=jnp.float32),
+                jnp.asarray(bias_lr, dtype=jnp.float32),
                 step_key,
             )
             if step in (1, fold_step):

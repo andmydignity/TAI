@@ -170,6 +170,12 @@ def jax_to_torch_state_dict(arch: str, params: dict, state: dict, cfg) -> dict:
     bias_t = _jax_to_torch_tensor(flat_s["backbone.core.moe.expert_bias"]).float()
     sd["backbone.core.moe.expert_bias"] = bias_t
     sd[inner_prefix + "core.moe.expert_bias"] = bias_t
+    if cfg_obj.num_core_layers > 1:
+        for i in range(cfg_obj.num_core_layers - 1):
+            ek = f"extra_cores.{i}.moe.expert_bias"
+            eb = _jax_to_torch_tensor(flat_s[f"backbone.{ek}"]).float()
+            sd[f"backbone.{ek}"] = eb
+            sd[inner_prefix + ek] = eb
     return sd
 
 
@@ -201,27 +207,34 @@ def torch_to_jax_params(arch: str, state_dict: dict, cfg):
     inner_prefix = "stage." + ("inner." * num_stages)
     bias_key_main = "backbone.core.moe.expert_bias"
     bias_key_alt = inner_prefix + "core.moe.expert_bias"
+    extra_bias_keys = {
+        inner_prefix + f"extra_cores.{i}.moe.expert_bias"
+        for i in range(max(0, cfg_obj.num_core_layers - 1))
+    }
 
     for k, t in state_dict.items():
-        if k.startswith("backbone.") or k in (bias_key_main, bias_key_alt):
+        if k.startswith("backbone.") or k in (bias_key_main, bias_key_alt) or k in extra_bias_keys:
             continue
         flat_p[k] = _torch_to_jax_array(t)
 
-    bias_src = state_dict.get(bias_key_main, state_dict.get(bias_key_alt))
-    bias_arr = _torch_to_jax_array(bias_src).astype(jnp.float32)
-    state = {
-        "backbone": {
-            "core": {
-                "moe": {
-                    "expert_bias": bias_arr,
-                    "last_expert_load": jnp.full(
-                        (cfg_obj.num_experts,), cfg_obj.top_k / float(cfg_obj.num_experts), dtype=jnp.float32
-                    ),
-                }
-            }
+    def _make_moe_s(bias_t):
+        return {
+            "expert_bias": _torch_to_jax_array(bias_t).astype(jnp.float32),
+            "last_expert_load": jnp.full(
+                (cfg_obj.num_experts,), cfg_obj.top_k / float(cfg_obj.num_experts), dtype=jnp.float32
+            ),
         }
-    }
-    return _unflatten_tree(flat_p), state
+
+    bias_src = state_dict.get(bias_key_main, state_dict.get(bias_key_alt))
+    bb_state = {"core": {"moe": _make_moe_s(bias_src)}}
+    if cfg_obj.num_core_layers > 1:
+        extra_s = {}
+        for i in range(cfg_obj.num_core_layers - 1):
+            ek = f"extra_cores.{i}.moe.expert_bias"
+            esrc = state_dict.get(f"backbone.{ek}", state_dict.get(inner_prefix + ek))
+            extra_s[str(i)] = {"moe": _make_moe_s(esrc)}
+        bb_state["extra_cores"] = extra_s
+    return _unflatten_tree(flat_p), {"backbone": bb_state}
 
 
 def main():
@@ -266,6 +279,8 @@ def main():
                 cfg["use_post_norm"] = True
             if "use_foldable_ffn" not in cfg and any(".ffn.w2." in k for k in ckpt["model"]):
                 cfg["use_foldable_ffn"] = True
+            if "use_qk_norm" not in cfg and any(".q_norm." in k for k in ckpt["model"]):
+                cfg["use_qk_norm"] = True
         params, state = torch_to_jax_params(arch, ckpt["model"], cfg)
         save_jax_checkpoint(
             args.out, arch=arch, cfg=cfg, params=params, state=state,

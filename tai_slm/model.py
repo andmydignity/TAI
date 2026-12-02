@@ -188,21 +188,47 @@ class HeadWiseGatedAttention(nn.Module):
     - Her attention başlığının çıktısı sigmoid kapı ile ölçeklenir (outlier bastırır, FP4 dostu!).
     - window_size=None -> Global Attention + Partial RoPE (partial_ratio=0.5).
     - window_size=W    -> Dar Sliding-Window Attention (SWA) + Full RoPE (partial_ratio=1.0).
+    - n_kv_heads != n_heads iken sıfır-kopya Grouped-Query Attention (GQA) kullanır.
+    - use_qk_norm=True iken Q ve K üzerinde head_dim RMSNorm uygular.
     """
-    def __init__(self, d_model: int, n_heads: int, max_seq: int, window_size: int = None):
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        max_seq: int,
+        window_size: int = None,
+        n_kv_heads: int = None,
+        use_qk_norm: bool = False,
+        rope_theta: float = 10000.0,
+    ):
         super().__init__()
         assert d_model % n_heads == 0
         self.n_heads = n_heads
         self.head_dim = d_model // n_heads
+        self.n_kv_heads = n_heads if n_kv_heads is None else int(n_kv_heads)
+        assert self.n_kv_heads >= 1 and self.n_heads % self.n_kv_heads == 0, (
+            f"n_heads ({self.n_heads}) n_kv_heads ({self.n_kv_heads}) ile tam bölünmeli"
+        )
+        self.use_gqa = (self.n_kv_heads != self.n_heads)
+        self.q_dim = self.n_heads * self.head_dim
+        self.kv_dim = self.n_kv_heads * self.head_dim
         self.window_size = window_size
         self.partial_ratio = 1.0 if window_size is not None else 0.5
+        self.rope_theta = float(rope_theta)
+        self.use_qk_norm = bool(use_qk_norm)
 
-        self.qkv = QADLinear(d_model, d_model * 3, bias=False)
+        self.qkv = QADLinear(d_model, self.q_dim + 2 * self.kv_dim, bias=False)
+        if self.use_qk_norm:
+            self.q_norm = RMSNorm(self.head_dim)
+            self.k_norm = RMSNorm(self.head_dim)
+        else:
+            self.q_norm = None
+            self.k_norm = None
         # Head-wise sigmoid gate: her başlık için skaler kapı
         self.head_gate = QADLinear(d_model, n_heads, bias=False)
         self.proj = QADLinear(d_model, d_model, bias=False)
 
-        cos, sin = build_rope_cache(max_seq, self.head_dim)
+        cos, sin = build_rope_cache(max_seq, self.head_dim, base=self.rope_theta)
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)
 
@@ -215,11 +241,20 @@ class HeadWiseGatedAttention(nn.Module):
         else:
             self.swa_mask = None
 
+    def _project_qkv(self, x: torch.Tensor):
+        B, S, _ = x.shape
+        q, k, v = self.qkv(x).split([self.q_dim, self.kv_dim, self.kv_dim], dim=-1)
+        q = q.view(B, S, self.n_heads, self.head_dim).transpose(1, 2)
+        k = k.view(B, S, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        v = v.view(B, S, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+        return q, k, v
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, S, D = x.shape
-        qkv = self.qkv(x).view(B, S, 3, self.n_heads, self.head_dim)
-        q, k, v = qkv.unbind(dim=2)
-        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        q, k, v = self._project_qkv(x)
 
         cos = self.rope_cos[:, :, :S, :].to(dtype=x.dtype)
         sin = self.rope_sin[:, :, :S, :].to(dtype=x.dtype)
@@ -228,15 +263,15 @@ class HeadWiseGatedAttention(nn.Module):
 
         if self.swa_mask is not None:
             if S <= self.window_size:
-                out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
-            elif x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and S >= 128 and (S % 64 == 0):
+                out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=self.use_gqa)
+            elif x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and self.head_dim >= 16 and S >= 128 and (S % 64 == 0):
                 flex_fn, bm = _get_flex_swa(S, self.window_size, x.device)
-                out = flex_fn(q, k, v, block_mask=bm)
+                out = flex_fn(q, k, v, block_mask=bm, enable_gqa=self.use_gqa)
             else:
                 mask = self.swa_mask[:S, :S]
-                out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+                out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=self.use_gqa)
         else:
-            out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=self.use_gqa)
 
         # Head-wise sigmoid gating: (B, S, H) -> (B, H, S, 1)
         gate = torch.sigmoid(self.head_gate(x).float()).to(x.dtype).transpose(1, 2).unsqueeze(-1)
@@ -249,7 +284,7 @@ class HeadWiseGatedAttention(nn.Module):
             cos = self.rope_cos[:, :, start:end, :]
             sin = self.rope_sin[:, :, start:end, :]
         else:
-            cos_all, sin_all = build_rope_cache(end, self.head_dim, device=device)
+            cos_all, sin_all = build_rope_cache(end, self.head_dim, base=self.rope_theta, device=device)
             cos = cos_all[:, :, start:end, :]
             sin = sin_all[:, :, start:end, :]
         return cos.to(device=device, dtype=dtype), sin.to(device=device, dtype=dtype)
@@ -257,9 +292,7 @@ class HeadWiseGatedAttention(nn.Module):
     @torch.no_grad()
     def prefill_with_cache(self, x: torch.Tensor, max_cache_len: int = None):
         B, S, D = x.shape
-        qkv = self.qkv(x).view(B, S, 3, self.n_heads, self.head_dim)
-        q, k, v = qkv.unbind(dim=2)
-        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        q, k, v = self._project_qkv(x)
 
         cos, sin = self._get_rope(0, S, x.device, x.dtype)
         q = apply_rotary_emb(q, cos, sin, partial_ratio=self.partial_ratio)
@@ -270,7 +303,7 @@ class HeadWiseGatedAttention(nn.Module):
             r_cos = self.rope_cos[:, :, :cap_rope, :].to(device=x.device, dtype=x.dtype)
             r_sin = self.rope_sin[:, :, :cap_rope, :].to(device=x.device, dtype=x.dtype)
         else:
-            c_all, s_all = build_rope_cache(cap_rope, self.head_dim, device=x.device)
+            c_all, s_all = build_rope_cache(cap_rope, self.head_dim, base=self.rope_theta, device=x.device)
             r_cos = c_all.to(device=x.device, dtype=x.dtype)
             r_sin = s_all.to(device=x.device, dtype=x.dtype)
 
@@ -282,9 +315,9 @@ class HeadWiseGatedAttention(nn.Module):
                 idx = torch.arange(S, device=x.device)
                 diff = idx[:, None] - idx[None, :]
                 mask = (diff >= 0) & (diff < W)
-            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=self.use_gqa)
 
-            k_win = torch.zeros((B, self.n_heads, W, self.head_dim), device=x.device, dtype=x.dtype)
+            k_win = torch.zeros((B, self.n_kv_heads, W, self.head_dim), device=x.device, dtype=x.dtype)
             v_win = torch.zeros_like(k_win)
             start = max(0, S - W)
             slots = torch.arange(start, S, device=x.device) % W
@@ -302,9 +335,9 @@ class HeadWiseGatedAttention(nn.Module):
                 "rope_sin": r_sin,
             }
         else:
-            out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=self.use_gqa)
             cap = max(S, max_cache_len or self.rope_cos.size(2))
-            k_buf = torch.zeros((B, self.n_heads, cap, self.head_dim), device=x.device, dtype=x.dtype)
+            k_buf = torch.zeros((B, self.n_kv_heads, cap, self.head_dim), device=x.device, dtype=x.dtype)
             v_buf = torch.zeros_like(k_buf)
             k_buf[:, :, :S, :] = k
             v_buf[:, :, :S, :] = v
@@ -327,9 +360,7 @@ class HeadWiseGatedAttention(nn.Module):
     def step_with_cache(self, x: torch.Tensor, cache: dict) -> torch.Tensor:
         B, S, D = x.shape
         pos = cache["pos"]
-        qkv = self.qkv(x).view(B, S, 3, self.n_heads, self.head_dim)
-        q, k, v = qkv.unbind(dim=2)
-        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        q, k, v = self._project_qkv(x)
 
         cos, sin = self._get_rope(pos, S, x.device, x.dtype)
         q = apply_rotary_emb(q, cos, sin, partial_ratio=self.partial_ratio)
@@ -344,12 +375,13 @@ class HeadWiseGatedAttention(nn.Module):
             cache["pos"] = new_pos
             valid_len = min(new_pos, W)
             out = F.scaled_dot_product_attention(
-                q, cache["k"][:, :, :valid_len, :], cache["v"][:, :, :valid_len, :], is_causal=False
+                q, cache["k"][:, :, :valid_len, :], cache["v"][:, :, :valid_len, :],
+                is_causal=False, enable_gqa=self.use_gqa,
             )
         else:
             if pos >= cache["k"].size(2):
                 new_cap = max(pos + 1, cache["k"].size(2) * 2)
-                new_k = torch.zeros((B, self.n_heads, new_cap, self.head_dim), device=x.device, dtype=x.dtype)
+                new_k = torch.zeros((B, self.n_kv_heads, new_cap, self.head_dim), device=x.device, dtype=x.dtype)
                 new_v = torch.zeros_like(new_k)
                 new_k[:, :, :pos, :] = cache["k"][:, :, :pos, :]
                 new_v[:, :, :pos, :] = cache["v"][:, :, :pos, :]
@@ -360,7 +392,8 @@ class HeadWiseGatedAttention(nn.Module):
             new_pos = pos + 1
             cache["pos"] = new_pos
             out = F.scaled_dot_product_attention(
-                q, cache["k"][:, :, :new_pos, :], cache["v"][:, :, :new_pos, :], is_causal=False
+                q, cache["k"][:, :, :new_pos, :], cache["v"][:, :, :new_pos, :],
+                is_causal=False, enable_gqa=self.use_gqa,
             )
 
         gate = torch.sigmoid(self.head_gate(x).float()).to(x.dtype).transpose(1, 2).unsqueeze(-1)
@@ -372,9 +405,7 @@ class HeadWiseGatedAttention(nn.Module):
         """CUDA Graph uyumlu sıfır host-sync sabit-şekilli tek adım attention."""
         B, S, D = x.shape
         pos_t = cache["pos_t"]
-        qkv = self.qkv(x).view(B, S, 3, self.n_heads, self.head_dim)
-        q, k, v = qkv.unbind(dim=2)
-        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        q, k, v = self._project_qkv(x)
 
         r_idx = pos_t.clamp(max=cache["rope_cos"].size(2) - 1)
         cos = cache["rope_cos"].index_select(2, r_idx)
@@ -388,14 +419,14 @@ class HeadWiseGatedAttention(nn.Module):
             cache["k"].index_copy_(2, slot, k)
             cache["v"].index_copy_(2, slot, v)
             mask = (cache["arange"] <= pos_t).view(1, 1, 1, W)
-            out = F.scaled_dot_product_attention(q, cache["k"], cache["v"], attn_mask=mask)
+            out = F.scaled_dot_product_attention(q, cache["k"], cache["v"], attn_mask=mask, enable_gqa=self.use_gqa)
         else:
             cap = cache["k"].size(2)
             slot = pos_t.clamp(max=cap - 1)
             cache["k"].index_copy_(2, slot, k)
             cache["v"].index_copy_(2, slot, v)
             mask = (cache["arange"] <= slot).view(1, 1, 1, cap)
-            out = F.scaled_dot_product_attention(q, cache["k"], cache["v"], attn_mask=mask)
+            out = F.scaled_dot_product_attention(q, cache["k"], cache["v"], attn_mask=mask, enable_gqa=self.use_gqa)
 
         pos_t.add_(1)
         gate = torch.sigmoid(self.head_gate(x).float()).to(x.dtype).transpose(1, 2).unsqueeze(-1)
@@ -518,6 +549,7 @@ class HierarchicalLoopedMoE(nn.Module):
         self.register_buffer("expert_bias", torch.zeros(num_experts, dtype=torch.float32))
         self.register_buffer("_accum_load", torch.zeros(num_experts, dtype=torch.float32), persistent=False)
         self.register_buffer("last_expert_load", torch.full((num_experts,), top_k / num_experts, dtype=torch.float32), persistent=False)
+        self.register_buffer("bias_lr_t", torch.tensor(float(bias_lr), dtype=torch.float32), persistent=False)
         self._accum_steps = 0
 
         # 8 Routed Experts (Triton Sparse MoE için yığılmış ağırlıklar)
@@ -580,7 +612,14 @@ class HierarchicalLoopedMoE(nn.Module):
         self.expert_bias = self.expert_bias.float()
         self._accum_load = self._accum_load.float()
         self.last_expert_load = self.last_expert_load.float()
+        self.bias_lr_t = self.bias_lr_t.float()
         return self
+
+    def set_bias_lr(self, lr: float):
+        """CUDA-Graph-safe in-place MoE dynamic bias öğrenme oranı güncellemesi (cooldown)."""
+        val = float(lr)
+        self.bias_lr = val
+        self.bias_lr_t.fill_(val)
 
     @torch.no_grad()
     def update_load_balance_bias(self):
@@ -591,7 +630,7 @@ class HierarchicalLoopedMoE(nn.Module):
         self.last_expert_load.copy_(avg_load)
         target = self.top_k / self.num_experts
         # Aşırı yüklenen uzmana -gamma, az yüklenene +gamma (FP32 -> swamping yok!)
-        delta = torch.sign(target - avg_load) * self.bias_lr
+        delta = torch.sign(target - avg_load) * self.bias_lr_t
         self.expert_bias.add_(delta)
         self.expert_bias.clamp_(-4.0, 4.0)
         self._accum_load.zero_()
@@ -695,10 +734,14 @@ class HierarchicalLoopedMoE(nn.Module):
 # =========================================================
 class GlobalSandwichBlock(nn.Module):
     def __init__(self, d_model: int, n_heads: int, d_ff: int, max_seq: int,
-                 use_post_norm: bool = True, foldable_ffn: bool = True):
+                 use_post_norm: bool = True, foldable_ffn: bool = True,
+                 n_kv_heads: int = None, use_qk_norm: bool = False, rope_theta: float = 10000.0):
         super().__init__()
         self.pre_norm1 = RMSNorm(d_model)
-        self.attn = HeadWiseGatedAttention(d_model, n_heads, max_seq=max_seq, window_size=None)
+        self.attn = HeadWiseGatedAttention(
+            d_model, n_heads, max_seq=max_seq, window_size=None,
+            n_kv_heads=n_kv_heads, use_qk_norm=use_qk_norm, rope_theta=rope_theta,
+        )
         self.post_norm1 = RMSNorm(d_model) if use_post_norm else nn.Identity()
 
         self.pre_norm2 = RMSNorm(d_model)
@@ -741,7 +784,8 @@ class LoopedCoreBlock(nn.Module):
                  top_k: int, max_patches: int, swa_window: int = 32,
                  use_second_conv: bool = True, use_cross_pass_gate: bool = True,
                  detach_moe_input: bool = True, use_post_norm: bool = True,
-                 foldable_ffn: bool = True):
+                 foldable_ffn: bool = True, n_kv_heads: int = None,
+                 use_qk_norm: bool = False, rope_theta: float = 10000.0):
         super().__init__()
         # 1) Gated ShortConv #1 (cache'siz)
         self.n_c1_in = RMSNorm(d_model)
@@ -760,7 +804,10 @@ class LoopedCoreBlock(nn.Module):
 
         # 3) Dar SWA (Global KV-Cache YOK!)
         self.n_swa_in = RMSNorm(d_model)
-        self.swa = HeadWiseGatedAttention(d_model, n_heads, max_seq=max_patches, window_size=swa_window)
+        self.swa = HeadWiseGatedAttention(
+            d_model, n_heads, max_seq=max_patches, window_size=swa_window,
+            n_kv_heads=n_kv_heads, use_qk_norm=use_qk_norm, rope_theta=rope_theta,
+        )
         self.n_swa_out = RMSNorm(d_model) if use_post_norm else nn.Identity()
 
         # Hiyerarşik Triton Sparse MoE
@@ -985,6 +1032,9 @@ class TAISLM(nn.Module):
 
     def update_moe_biases(self):
         self.core.moe.update_load_balance_bias()
+
+    def set_moe_bias_lr(self, lr: float):
+        self.core.moe.set_bias_lr(lr)
 
     def forward(self, idx: torch.Tensor, targets: torch.Tensor = None,
                 use_mtp: bool = True, return_loop_probs: bool = False):

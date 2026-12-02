@@ -3,7 +3,7 @@
 Tokenizer'sız (ham UTF-8 byte akışı, `vocab=256`), az parametreyle yüksek veri/bellek verimliliği, olay-güdümlü akışkan çıkarım ve 4-bit (NVFP4 E2M1) dağıtım için tasarlanmış bağımsız proto-library paketi.
 
 - **v1.1 ([SPEC.md](SPEC.md)):** Sabit 16-Byte BLT + 2-Tur Looped Sparse MoE (`8E Top-2`, Aux-Loss-Free Dynamic Bias, Cross-Loop Cooldown) + Eğitim İçi `3→2` Matris Katlama + Byte-MTP.
-- **v2 ([SPEC_v2.md](SPEC_v2.md)):** Rekürsif **H-Net Dynamic Chunking** (`1-Stage` & `2-Stage`) + Autotuned `triton_causal_ema_scan` + **Plain 2L-FFN + Saf Pre-Norm** *(tek-fazlı eğitim, sıfır katlama hatası)* + **Sadeleştirilmiş Global Core (`1×ShortConv + Dar SWA + Tam-dX MoE`)** + **Byte-Grounded Chunk-Level MTP (`CMTP w=0.20`)** + **Olay-Güdümlü Rekürsif N-Aşamalı CUDA Graph Streaming Cache (`use_cache=True` varsayılan)** + **Opsiyonel Ölçekleme (`GQA`, `QK-Norm`, `rope_theta`, `swa_window`, `GlobalBackbone` derinliği, MoE `bias_lr` cooldown, `--grad-checkpoint`)** + **Saf JAX/TPU v6e Portu** ve çift yönlü kayıpsız `.pt ↔ .npz` checkpoint çevirici.
+- **v2 ([SPEC_v2.md](SPEC_v2.md)):** Rekürsif **H-Net Dynamic Chunking** (`1-Stage` & `2-Stage`) + Autotuned `triton_causal_ema_scan` + **Plain 2L-FFN + Saf Pre-Norm** *(tek-fazlı eğitim, sıfır katlama hatası)* + **Sadeleştirilmiş Global Core (`1×ShortConv + Dar SWA + Tam-dX MoE`)** + **Byte-Grounded Chunk-Level MTP (`CMTP w=0.20`)** + **Kalıcı Sınırlı N-Aşamalı CUDA Graph + Graf-İçi Örnekleme Streaming Cache (`use_cache=True` varsayılan)** + **4 Fused Triton Attention/Decode Çekirdeği (`QKV+QKNorm+RoPE` BSHD, `HeadGateTranspose`, `ShortConvStep`, `MoEStepSingle`)** + **Opsiyonel Ölçekleme (`GQA`, `QK-Norm`, `rope_theta`, `swa_window`, `GlobalBackbone` derinliği, MoE `bias_lr` cooldown, `--grad-checkpoint`)** + **Saf JAX/TPU v6e Portu (`jax.lax.fori_loop` bucketed decode)** ve çift yönlü kayıpsız `.pt ↔ .npz` checkpoint çevirici.
 
 ---
 
@@ -14,10 +14,10 @@ TAI/
 ├── pyproject.toml           # PEP 621 paket tanımı (opsiyonel [torch] / [jax] ekstraları; pip install -e .)
 ├── tai_slm/                 # Doğrudan kopyalanabilir veya kurulabilir bağımsız proto-library paketi
 │   ├── __init__.py          # Birleşik fabrika build_model("v1"|"v2"), TrainConfig, train(), ByteSource & opsiyonel Torch guard
-│   ├── kernels.py           # Autotuned Triton (Sparse MoE PadSkip, Strided ShortConv, Causal EMA, Plain 2L-FFN, CosineBoundary, ChunkedLinearCE, FP4 E2M1, Grouped BF16-SR Muon/AdamW) + CPU fallback
+│   ├── kernels.py           # Triton (Sparse MoE PadSkip & StepSingle, Strided ShortConv & StepInplace, Causal EMA, Plain 2L-FFN, Fused QKV+QKNorm+RoPE BSHD, HeadGateTranspose, CosineBoundary, ChunkedCE, FP4 E2M1, Grouped BF16-SR Muon/AdamW)
 │   ├── model.py             # v1.1 (TAISLM) ve ortak bloklar (FoldableFFN, HeadWiseGatedAttention, HierarchicalLoopedMoE)
-│   ├── model_v2.py          # v2 (TAISLMv2: Plain 2L-FFN + Pre-Norm varsayılan, HNetStage, ChunkRouter, CMTP, Streaming)
-│   ├── jax_slm.py           # Sıfır Flax/Optax/Torch bağımlılıklı saf JAX/XLA v1.1 & v2 + Streaming Cache (jax.lax.cond)
+│   ├── model_v2.py          # v2 (TAISLMv2: Plain 2L-FFN + Pre-Norm varsayılan, HNetStage, ChunkRouter, CMTP, Kalıcı N-Stage CUDA Graph + In-Graph Sampling)
+│   ├── jax_slm.py           # Sıfır Flax/Optax/Torch bağımlılıklı saf JAX/XLA v1.1 & v2 + Streaming Cache (jax.lax.cond & jax.lax.fori_loop bucketed decode)
 │   ├── ckpt_convert.py      # Kayıpsız çift yönlü JAX (.npz uint16-BF16) <-> PyTorch (.pt strict=True) çevirici
 │   ├── data.py              # Ayrıştırılmış ByteSource (Memmap/Stream/TextFile) & lazy TorchBatchFeeder / JaxBatchFeeder
 │   └── trainer.py           # Birleşik PyTorch/Triton & Saf JAX/XLA eğitim motoru (TrainConfig + train(), --grad-accum)
@@ -126,18 +126,19 @@ python3 -m tai_slm.ckpt_convert --in model.npz --out model.pt
 | **TAI-SLM v2 + CMTP** *(`w=0.20`)* | `5.56M` | `0.6665` / `0.96` / `1.95` | `40/40` vs Base (`t=-17.93`), `LoopDiff=0.303`, `73.3k B/s`, `1598 MB` VRAM |
 | **TAI-SLM v2 Slim** *(`1×ShortConv + Tam-dX MoE`, `3→2`)* | `5.23M` | `0.6629` / `0.96` / `1.94` | `33/40` vs CMTP (`t=-5.70`), `79.9k B/s`, `1505 MB` VRAM |
 | **A/B: Plain 2L-FFN** *(`Post-Norm` var)* | `5.23M` | **`0.6437`** / **`0.93`** / **`1.90`** | `40/40` vs Slim (`t=-29.67`), `86.0k B/s`, `1349 MB` VRAM (`FP4 QAD=0.6420`) |
-| **TAI-SLM v2 (Varsayılan — Plain 2L-FFN + Saf Pre-Norm)** | **`5.22M`** | **`0.6449`** / **`0.93`** / **`1.91`** | **`40/40`** vs Slim (`t=-30.83`), **`163.4k B/s`** *(öncesi `104.2k`, `+56.8%`)*, **`819 MB` VRAM** *(öncesi `1229 MB`, `-33.4%`)* |
+| **TAI-SLM v2 (Varsayılan — Plain 2L-FFN + Saf Pre-Norm)** | **`5.22M`** | **`0.6449`** / **`0.93`** / **`1.91`** | **`40/40`** vs Slim (`t=-30.83`), CG Step: **`171.1k B/s`** (`95.75 ms`, **`803.1 MB`** Peak; öncesi `104.25 ms / 157.2k / 818.6 MB`) |
+| **Ölçekli 2-Stage GQA `8:2`** (`B=2, L=4096` CG Step) | `29.38M` *(eğitim)* | — | `ck=F`: **`48.2k B/s`** (`169.95 ms`, **`905.2 MB`**) \| `ck=T`: **`42.4k B/s`** (`192.99 ms`, **`509.2 MB`**; öncesi `224.11 ms / 36.6k`) |
 | **4-Bit NVFP4 QAD** *(v2 Varsayılan BF16 → FP4, `250` adım, **`33.2s`**)* | `5.22M` *(~`2.49 MB` FP4)* | **`0.6434`** / **`0.93`** / **`1.90`** | CUDA Graph + Chunked KL-CE: **`2.08x`** daha hızlı *(öncesi `69.0s`)*, **`908 MB` VRAM** *(öncesi `1210 MB`)* |
 
-### 2. Event-Driven Streaming Cache Hızı (`use_cache=False` vs `use_cache=True` + 3-Aşamalı CUDA Graph)
+### 2. Event-Driven Streaming Cache Hızı (`use_cache=False` vs `use_cache=True` + Kalıcı N-Aşamalı CUDA Graph)
 | Platform / Senaryo | Recompute (`False`) | **StreamCache (`True`)** | Hızlanma | Global Skip (`b_t=0`) |
 | --- | ---: | ---: | ---: | :---: |
-| **GPU RTX 3050** (`37B + 512B`, BF16 CUDA Graph) | `50.5 B/s` (`10.14s`) | **`1,298.1 B/s`** (`0.39s`) | **`25.7x`** | `%75.7` |
-| **GPU RTX 3050** (`2048B + 512B`, BF16 CUDA Graph) | `88.9 B/s` (`5.76s`) | **`1,457.7 B/s`** (`0.35s`) | **`16.4x`** | `%78.7` *(Cache: `3.86 MB`)* |
-| **GPU RTX 3050** (`2048B + 512B`, **FP4-Baked** CUDA Graph) | — | **`1,475.0 B/s`** (`0.35s`) | **`62.8x`** *(vs `23.5 B/s`)* | `%79.6` |
-| **GPU RTX 3050 2-Stage** (`512B + 512B`, GQA `8:2` + QK-Norm + `2×Core/4×Glob`) | `51.0 B/s` | **`838.3 B/s`** *(FP4-CG: **`942.1 B/s`**)* | **`16.4x`** *(4.52x CG/Eager)* | `64/64` Parite *(GQA KV: `4.00x` küçük)* |
-| **CPU** (`512B + 128B`, PyTorch FP32) | `18.4 B/s` (`6.97s`) | **`329.6 B/s`** (`0.39s`) | **`17.9x`** | `%78.0` |
-| **JAX CPU XLA** (`generate_jax` v2, FP32) | `1.1 B/s` | **`55.2 B/s`** | **`48.7x`** | *Tek `@jax.jit` recompile=0* |
+| **GPU RTX 3050** (`37B + 512B`, BF16 CUDA Graph) | `63.4 B/s` (`8.07s`) | **`1,877.1 B/s`** (`0.27s`) | **`29.6x`** | `%79.1` |
+| **GPU RTX 3050** (`2048B + 512B`, BF16 CUDA Graph) | `92.3 B/s` (`5.55s`) | **`2,667.3 B/s`** (`0.19s`) | **`28.9x`** | `%76.5` *(öncesi `1,427.1 B/s`)* |
+| **GPU RTX 3050** (`2048B + 512B`, **FP4-Baked** CUDA Graph) | — | **`2,893.7 B/s`** (`0.18s`) | **64/64 Parite** | `%82.4` *(öncesi `1,420.0 B/s`)* |
+| **GPU RTX 3050 2-Stage** (`512B + 512B`, GQA `8:2` + QK-Norm + `2×Core/4×Glob`) | `50.0 B/s` | **`1,326.4 B/s`** *(FP4-CG: **`1,353.5 B/s`**)* | **`26.5x`** *(6.22x CG/Eager `213.4 B/s`)* | `64/64` Parite *(GQA KV: `4.00x` küçük)* |
+| **CPU** (`512B + 128B`, PyTorch FP32) | `18.1 B/s` (`7.06s`) | **`339.5 B/s`** (`0.38s`) | **`18.7x`** | `%80.3` |
+| **JAX CPU XLA** (`generate_jax` v2, FP32 `fori_loop`) | `1.1 B/s` | **`408.5 B/s`** (`64B` 1-St: `444.1 / warm 713.3 B/s`, 2-St: `340.0 B/s`) | **`362.1x`** | *`fori_loop` bucket recompile=0* |
 
 ### 3. RTX 3050 (4 GB VRAM) Bağlam & Batch Ölçekleme (`train_pretrain` v2 BF16)
 | Konfigürasyon (`B × L`) | Öncesi Peak VRAM | **Sonrası Peak VRAM** | Kazanım |

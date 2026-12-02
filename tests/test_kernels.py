@@ -16,12 +16,17 @@ from tai_slm import (
     triton_plain_2l_ffn,
     triton_cosine_boundary_prob,
     chunked_linear_cross_entropy,
+    triton_qkv_qk_norm_rope,
+    triton_head_gate_transpose,
+    triton_shortconv_step_inplace,
+    triton_moe_step_single,
     BF16SRAdamW,
     BF16SRMuonHybrid,
     split_muon_adam_params,
     TAISLMv2Config,
     build_model,
 )
+from tai_slm.kernels import _qkv_qk_norm_rope_pytorch
 
 device = torch.device("cuda")
 torch.manual_seed(42)
@@ -396,6 +401,122 @@ def test_v2_optimization_kernels():
     print("  Grouped BF16SRMuonHybrid + BF16SRAdamW (3 adım): OK & Sonlu!\n")
 
 
+def test_attention_and_streaming_kernels():
+    print("=== 7. TEST: Fused QKV+QKNorm+RoPE, HeadGateTranspose, ShortConvStep & MoEStepSingle ===")
+
+    def _rel(a, b):
+        return ((a.float() - b.float()).abs() / b.float().abs().clamp(min=1.0)).max().item()
+
+    # 7a) triton_qkv_qk_norm_rope (MHA & GQA 8:2, QK-Norm ON/OFF, Partial & Full RoPE, non-pow2 head_dim=24, pos_offset)
+    for dt, tol in [(torch.float32, 1e-5), (torch.bfloat16, 1e-2)]:
+        for Hq, Hkv, Hd, pr, use_norm, S in [
+            (8, 2, 32, 0.5, True, 256),
+            (8, 2, 32, 1.0, False, 192),
+            (8, 2, 24, 0.5, True, 64),
+            (4, 4, 64, 1.0, True, 1),
+        ]:
+            B = 2 if S > 1 else 1
+            max_seq = 512
+            qkv0 = torch.randn(B, S, (Hq + 2 * Hkv) * Hd, device=device, dtype=dt) * 0.5
+            t_pos = torch.arange(max_seq, device=device, dtype=torch.float32)
+            freqs = torch.outer(t_pos, 1.0 / (10000.0 ** (torch.arange(0, Hd // 2, device=device).float() / (Hd // 2))))
+            cos, sin = freqs.cos()[None, None, :, :], freqs.sin()[None, None, :, :]
+            qw0 = torch.randn(Hd, device=device, dtype=dt) * 0.25 + 1.0 if use_norm else None
+            kw0 = torch.randn(Hd, device=device, dtype=dt) * 0.25 + 1.0 if use_norm else None
+
+            qkv_ref = qkv0.detach().float().clone().requires_grad_(True)
+            qkv_tri = qkv0.detach().clone().requires_grad_(True)
+            qw_ref = qw0.detach().float().clone().requires_grad_(True) if use_norm else None
+            kw_ref = kw0.detach().float().clone().requires_grad_(True) if use_norm else None
+            qw_tri = qw0.detach().clone().requires_grad_(True) if use_norm else None
+            kw_tri = kw0.detach().clone().requires_grad_(True) if use_norm else None
+
+            if S == 1:
+                pos_t = torch.tensor([17], device=device, dtype=torch.long)
+                with torch.no_grad():
+                    qr, kr, vr = _qkv_qk_norm_rope_pytorch(qkv_ref, qw_ref, kw_ref, cos, sin, Hq, Hkv, pr, 1e-6, pos_t)
+                    qt, kt, vt = triton_qkv_qk_norm_rope(qkv_tri, qw_tri, kw_tri, cos, sin, Hq, Hkv, pr, 1e-6, pos_t)
+                    assert max(_rel(qt, qr), _rel(kt, kr), _rel(vt, vr)) < tol
+                continue
+
+            qr, kr, vr = _qkv_qk_norm_rope_pytorch(qkv_ref, qw_ref, kw_ref, cos, sin, Hq, Hkv, pr, 1e-6)
+            qt, kt, vt = triton_qkv_qk_norm_rope(qkv_tri, qw_tri, kw_tri, cos, sin, Hq, Hkv, pr, 1e-6)
+            gq, gk, gv = torch.randn_like(qt), torch.randn_like(kt), torch.randn_like(vt)
+            torch.autograd.backward([qr, kr, vr], [gq.float(), gk.float(), gv.float()])
+            torch.autograd.backward([qt, kt, vt], [gq, gk, gv])
+            err_qkv_rope = max(
+                _rel(qt, qr), _rel(kt, kr), _rel(vt, vr),
+                _rel(qkv_tri.grad, qkv_ref.grad),
+                _rel(qw_tri.grad, qw_ref.grad) if use_norm else 0.0,
+                _rel(kw_tri.grad, kw_ref.grad) if use_norm else 0.0,
+            )
+            assert err_qkv_rope < tol, f"QKV+QKNorm+RoPE parite hatası ({dt}, {Hq}:{Hkv}, D={Hd}): {err_qkv_rope}"
+
+    # Hız: Fused Triton vs PyTorch ops (B=2, S=1536, H=8:2, QK-Norm=ON BF16)
+    qkv_b = torch.randn(2, 1536, 12 * 32, device=device, dtype=torch.bfloat16, requires_grad=True)
+    qw_b = torch.ones(32, device=device, dtype=torch.bfloat16, requires_grad=True)
+    kw_b = torch.ones(32, device=device, dtype=torch.bfloat16, requires_grad=True)
+    t_b = torch.arange(1536, device=device, dtype=torch.float32)
+    f_b = torch.outer(t_b, 1.0 / (10000.0 ** (torch.arange(0, 16, device=device).float() / 16.0)))
+    cb, sb = f_b.cos()[None, None, :, :], f_b.sin()[None, None, :, :]
+    gq_b = torch.randn(2, 8, 1536, 32, device=device, dtype=torch.bfloat16)
+    gk_b = torch.randn(2, 2, 1536, 32, device=device, dtype=torch.bfloat16)
+    gv_b = torch.randn(2, 2, 1536, 32, device=device, dtype=torch.bfloat16)
+
+    def _run_pt_qkv():
+        qkv_b.grad = qw_b.grad = kw_b.grad = None
+        q, k, v = _qkv_qk_norm_rope_pytorch(qkv_b, qw_b, kw_b, cb, sb, 8, 2, 0.5, 1e-6)
+        torch.autograd.backward([q, k, v], [gq_b, gk_b, gv_b])
+
+    def _run_tri_qkv():
+        qkv_b.grad = qw_b.grad = kw_b.grad = None
+        q, k, v = triton_qkv_qk_norm_rope(qkv_b, qw_b, kw_b, cb, sb, 8, 2, 0.5, 1e-6)
+        torch.autograd.backward([q, k, v], [gq_b, gk_b, gv_b])
+
+    ms_pt_qkv = bench(_run_pt_qkv, iters=30)
+    ms_tri_qkv = bench(_run_tri_qkv, iters=30)
+    print(f"  triton_qkv_qk_norm_rope OK | BF16 Fwd+Bwd: PyTorch={ms_pt_qkv:.2f}ms vs Triton={ms_tri_qkv:.2f}ms ({ms_pt_qkv/ms_tri_qkv:.2f}x)")
+
+    # 7b) triton_head_gate_transpose
+    for dt, tol in [(torch.float32, 1e-5), (torch.bfloat16, 1.5e-2)]:
+        ao = torch.randn(2, 8, 512, 32, device=device, dtype=dt)
+        gl = torch.randn(2, 512, 8, device=device, dtype=dt)
+        ao1, gl1 = ao.clone().detach().requires_grad_(True), gl.clone().detach().requires_grad_(True)
+        ao2, gl2 = ao.clone().detach().requires_grad_(True), gl.clone().detach().requires_grad_(True)
+        g_ref = torch.sigmoid(gl1.float()).to(dt).transpose(1, 2).unsqueeze(-1)
+        y_ref = (ao1 * g_ref).transpose(1, 2).contiguous().view(2, 512, 256)
+        y_tri = triton_head_gate_transpose(ao2, gl2)
+        dy = torch.randn_like(y_ref)
+        y_ref.backward(dy)
+        y_tri.backward(dy)
+        assert max(_rel(y_tri, y_ref), _rel(ao2.grad, ao1.grad), _rel(gl2.grad, gl1.grad)) < tol
+    print("  triton_head_gate_transpose (FP32 & BF16 Fwd+Bwd): OK!")
+
+    # 7c) triton_shortconv_step_inplace + triton_moe_step_single
+    with torch.no_grad():
+        in_p = torch.randn(1, 1, 512, device=device, dtype=torch.bfloat16)
+        h_ref = torch.randn(1, 6, 256, device=device, dtype=torch.bfloat16)
+        h_tri = h_ref.clone()
+        cw = torch.randn(256, 7, device=device, dtype=torch.bfloat16)
+        v_r, g_r = in_p.chunk(2, dim=-1)
+        win_r = torch.cat([h_ref, v_r], dim=1)
+        h_ref.copy_(win_r[:, 1:, :])
+        yr = ((win_r.float() * cw.flip(1).transpose(0, 1).float().unsqueeze(0)).sum(1, keepdim=True) * F.silu(g_r.float())).to(torch.bfloat16)
+        yt = triton_shortconv_step_inplace(in_p, h_tri, cw)
+        assert _rel(yt, yr) < 1.5e-2 and _rel(h_tri, h_ref) < 1e-4
+
+        W1m = torch.randn(8, 256, 512, device=device, dtype=torch.bfloat16) * 0.1
+        W2m = torch.randn(8, 512, 256, device=device, dtype=torch.bfloat16) * 0.1
+        xm = torch.randn(1, 1, 256, device=device, dtype=torch.bfloat16)
+        ids_m = torch.tensor([1, 5], device=device, dtype=torch.long)
+        tw_m = torch.tensor([0.7, 0.3], device=device, dtype=torch.bfloat16)
+        W1s, W2s = W1m[ids_m], W2m[ids_m]
+        ym_r = (torch.bmm(F.silu(torch.bmm(xm[0].unsqueeze(0).expand(2, 1, 256), W1s)), W2s).squeeze(1) * tw_m.unsqueeze(-1)).sum(0).view(1, 1, 256)
+        ym_t = triton_moe_step_single(xm, W1m, W2m, ids_m, tw_m)
+        assert _rel(ym_t, ym_r) < 3e-2
+    print("  triton_shortconv_step_inplace & triton_moe_step_single (BF16): OK!\n")
+
+
 if __name__ == "__main__":
     print(f"GPU: {torch.cuda.get_device_name(0)}\n")
     test_gated_shortconv()
@@ -404,4 +525,5 @@ if __name__ == "__main__":
     test_sparse_moe()
     test_causal_ema_scan()
     test_v2_optimization_kernels()
+    test_attention_and_streaming_kernels()
     print("TÜM TRITON KERNEL TESTLERİ BAŞARIYLA GEÇTİ!")

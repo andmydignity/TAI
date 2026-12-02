@@ -266,9 +266,10 @@ _jax_plain_2l_ffn = jax.checkpoint(
 )
 
 
-def jax_foldable_ffn(x: jnp.ndarray, p: dict, alpha: jax.Array) -> jnp.ndarray:
+def jax_foldable_ffn(x: jnp.ndarray, p: dict, alpha: jax.Array, use_ffn_remat: bool = True) -> jnp.ndarray:
     if "w_down_folded" in p:
-        return _jax_plain_2l_ffn(x, p["w1"]["weight"], p["w_down_folded"]["weight"])
+        fn = _jax_plain_2l_ffn if use_ffn_remat else _jax_plain_2l_ffn_raw
+        return fn(x, p["w1"]["weight"], p["w_down_folded"]["weight"])
     h1 = jax.nn.silu(_linear(x, p["w1"]["weight"]))
     z2 = _linear(h1, p["w2"]["weight"])
     a = jnp.asarray(alpha, dtype=z2.dtype)
@@ -344,10 +345,15 @@ def jax_local_byte_block(
     return x
 
 
-def jax_local_conv_block(x: jnp.ndarray, p: dict, alpha: jax.Array) -> jnp.ndarray:
+def jax_local_conv_block(x: jnp.ndarray, p: dict, alpha: jax.Array, use_ffn_remat: bool = True) -> jnp.ndarray:
     x = x + jax_gated_shortconv_layer(rms_norm(x, p["n1"]["weight"]), p["conv"])
-    x = x + jax_foldable_ffn(rms_norm(x, p["n2"]["weight"]), p["ffn"], alpha)
+    x = x + jax_foldable_ffn(rms_norm(x, p["n2"]["weight"]), p["ffn"], alpha, use_ffn_remat=use_ffn_remat)
     return x
+
+
+_jax_local_conv_block_ckpt = jax.checkpoint(
+    lambda x_, p_, a_: jax_local_conv_block(x_, p_, a_, use_ffn_remat=False)
+)
 
 
 def jax_global_sandwich_block(
@@ -358,13 +364,14 @@ def jax_global_sandwich_block(
     rope_cache: tuple = None,
     n_kv_heads: int = None,
     rope_theta: float = 10000.0,
+    use_ffn_remat: bool = True,
 ) -> jnp.ndarray:
     h_attn = jax_head_wise_gated_attention(
         rms_norm(x, p["pre_norm1"]["weight"]), p["attn"], n_heads, window_size=None,
         rope_cache=rope_cache, n_kv_heads=n_kv_heads, rope_theta=rope_theta,
     )
     x = x + _opt_norm(h_attn, p, "post_norm1")
-    h_ffn = jax_foldable_ffn(rms_norm(x, p["pre_norm2"]["weight"]), p["ffn"], alpha)
+    h_ffn = jax_foldable_ffn(rms_norm(x, p["pre_norm2"]["weight"]), p["ffn"], alpha, use_ffn_remat=use_ffn_remat)
     x = x + _opt_norm(h_ffn, p, "post_norm2")
     return x
 
@@ -381,9 +388,10 @@ def jax_hierarchical_moe(
     valid_mask: jnp.ndarray = None,
     cooldown_lambda: float = 0.4,
     detach_input: bool = True,
+    use_ffn_remat: bool = True,
 ):
     B, S, D = x.shape
-    shared_out = jax_foldable_ffn(x, p["shared_manager"], alpha)
+    shared_out = jax_foldable_ffn(x, p["shared_manager"], alpha, use_ffn_remat=use_ffn_remat)
 
     # Zero-Cat Router: (B, S, 2*D) FP32 kopyası açmadan ağırlığı [W_x, W_s] ayırıp ortak normla ölçekle
     rw = p["router"]["weight"].astype(jnp.float32)
@@ -449,6 +457,7 @@ def jax_looped_core_block(
     swa_rope_cache: tuple = None,
     n_kv_heads: int = None,
     rope_theta: float = 10000.0,
+    use_ffn_remat: bool = True,
 ):
     if prev_state is not None and "cross_pass_gate" in p:
         gate_in = jnp.concatenate([x, prev_state], axis=-1)
@@ -477,6 +486,7 @@ def jax_looped_core_block(
         prev_probs=prev_probs,
         valid_mask=valid_mask,
         detach_input=detach_moe_input,
+        use_ffn_remat=use_ffn_remat,
     )
     x = x + _opt_norm(moe_out, p, "n_moe_out")
     return x, cur_probs, pass_load
@@ -904,9 +914,12 @@ def _apply_global_backbone(
     else:
         cores_s = [backbone_or_moe_state]
 
+    use_ffn_remat = not grad_checkpoint
+
     def _sandwich_fn(x_, p_, a_, rc_):
         return jax_global_sandwich_block(
-            x_, p_, n_heads, a_, rope_cache=rc_, n_kv_heads=n_kv_heads, rope_theta=rope_theta
+            x_, p_, n_heads, a_, rope_cache=rc_, n_kv_heads=n_kv_heads, rope_theta=rope_theta,
+            use_ffn_remat=use_ffn_remat,
         )
 
     def _core_fn(x_, se_, p_, s_, a_, ps_, pp_, vm_, rc_):
@@ -914,7 +927,7 @@ def _apply_global_backbone(
             x_, se_, p_, s_, a_, n_heads, num_experts, top_k, swa_window,
             prev_state=ps_, prev_probs=pp_, valid_mask=vm_,
             detach_moe_input=detach_moe_input, swa_rope_cache=rc_,
-            n_kv_heads=n_kv_heads, rope_theta=rope_theta,
+            n_kv_heads=n_kv_heads, rope_theta=rope_theta, use_ffn_remat=use_ffn_remat,
         )
 
     if grad_checkpoint:
@@ -1032,7 +1045,7 @@ def _apply_hnet_stage(
     num_stages = len(cfg.target_ratios)
     target_ratio = cfg.target_ratios[stage_idx]
     m_cap = compute_m_cap(max_in_len, target_ratio, cap_factor=cfg.cap_factor, align=64)
-    local_blk_fn = jax.checkpoint(jax_local_conv_block) if cfg.grad_checkpoint else jax_local_conv_block
+    local_blk_fn = _jax_local_conv_block_ckpt if cfg.grad_checkpoint else jax_local_conv_block
 
     h = x
     for i in range(len(sp["enc_blocks"])):
@@ -1559,12 +1572,13 @@ def _attn_prefill_jax(
     max_cache_len: int = None,
     n_kv_heads: int = None,
     rope_theta: float = 10000.0,
+    rope_cache: tuple = None,
 ):
     B, S, D = x.shape
     head_dim = D // n_heads
     n_kv = n_heads if n_kv_heads is None else int(n_kv_heads)
     partial_ratio = 1.0 if window_size is not None else 0.5
-    cos, sin = build_rope_cache(S, head_dim, base=rope_theta)
+    cos, sin = rope_cache if rope_cache is not None else build_rope_cache(S, head_dim, base=rope_theta)
 
     q, k, v = _project_qkv_jax(x, p, n_heads, n_kv_heads=n_kv)
     q = apply_rotary_emb(q, cos, sin, partial_ratio=partial_ratio)
@@ -1601,13 +1615,14 @@ def _attn_step_jax(
     cache: dict,
     n_kv_heads: int = None,
     rope_theta: float = 10000.0,
+    rope_cs: tuple = None,
 ):
     B, _, D = x_step.shape
     head_dim = D // n_heads
     n_kv = n_heads if n_kv_heads is None else int(n_kv_heads)
     partial_ratio = 1.0 if window_size is not None else 0.5
     pos = cache["pos"]
-    cos, sin = _rope_at_pos_jax(pos, head_dim, base=rope_theta)
+    cos, sin = rope_cs if rope_cs is not None else _rope_at_pos_jax(pos, head_dim, base=rope_theta)
 
     q, k, v = _project_qkv_jax(x_step, p, n_heads, n_kv_heads=n_kv)
     q = apply_rotary_emb(q, cos, sin, partial_ratio=partial_ratio)
@@ -1700,11 +1715,12 @@ def _sandwich_prefill_jax(
     max_cache_len: int = None,
     n_kv_heads: int = None,
     rope_theta: float = 10000.0,
+    rope_cache: tuple = None,
 ):
     h_attn, kv = _attn_prefill_jax(
         rms_norm(x, p["pre_norm1"]["weight"]), p["attn"], n_heads,
         window_size=None, max_cache_len=max_cache_len,
-        n_kv_heads=n_kv_heads, rope_theta=rope_theta,
+        n_kv_heads=n_kv_heads, rope_theta=rope_theta, rope_cache=rope_cache,
     )
     x = x + _opt_norm(h_attn, p, "post_norm1")
     h_ffn = jax_foldable_ffn(rms_norm(x, p["pre_norm2"]["weight"]), p["ffn"], alpha)
@@ -1720,10 +1736,11 @@ def _sandwich_step_jax(
     kv: dict,
     n_kv_heads: int = None,
     rope_theta: float = 10000.0,
+    rope_cs: tuple = None,
 ):
     h_attn, new_kv = _attn_step_jax(
         rms_norm(x_step, p["pre_norm1"]["weight"]), p["attn"], n_heads,
-        None, kv, n_kv_heads=n_kv_heads, rope_theta=rope_theta,
+        None, kv, n_kv_heads=n_kv_heads, rope_theta=rope_theta, rope_cs=rope_cs,
     )
     x = x_step + _opt_norm(h_attn, p, "post_norm1")
     h_ffn = jax_foldable_ffn(rms_norm(x, p["pre_norm2"]["weight"]), p["ffn"], alpha)
@@ -1746,6 +1763,7 @@ def _core_prefill_jax(
     detach_moe_input: bool = True,
     n_kv_heads: int = None,
     rope_theta: float = 10000.0,
+    swa_rope_cache: tuple = None,
 ):
     if prev_state is not None and "cross_pass_gate" in p:
         gate_in = jnp.concatenate([x, prev_state], axis=-1)
@@ -1762,6 +1780,7 @@ def _core_prefill_jax(
     sa, swa_kv = _attn_prefill_jax(
         rms_norm(x, p["n_swa_in"]["weight"]), p["swa"], n_heads,
         window_size=swa_window, n_kv_heads=n_kv_heads, rope_theta=rope_theta,
+        rope_cache=swa_rope_cache,
     )
     x = x + _opt_norm(sa, p, "n_swa_out")
     loop_cache["swa"] = swa_kv
@@ -1788,6 +1807,7 @@ def _core_step_jax(
     prev_probs: jnp.ndarray = None,
     n_kv_heads: int = None,
     rope_theta: float = 10000.0,
+    swa_rope_cs: tuple = None,
 ):
     if prev_state is not None and "cross_pass_gate" in p:
         gate_in = jnp.concatenate([x_step, prev_state], axis=-1)
@@ -1804,6 +1824,7 @@ def _core_step_jax(
     sa, swa_kv = _attn_step_jax(
         rms_norm(x, p["n_swa_in"]["weight"]), p["swa"], n_heads,
         swa_window, loop_cache["swa"], n_kv_heads=n_kv_heads, rope_theta=rope_theta,
+        rope_cs=swa_rope_cs,
     )
     x = x + _opt_norm(sa, p, "n_swa_out")
     new_lc["swa"] = swa_kv
@@ -1830,16 +1851,18 @@ def _backbone_prefill_jax(
     n_kv_heads: int = None,
     rope_theta: float = 10000.0,
 ):
+    head_dim = z.shape[-1] // n_heads
+    g_rope = build_rope_cache(z.shape[1], head_dim, base=rope_theta)
     g, pre_kv = _sandwich_prefill_jax(
         z, bp["prelude"], n_heads, alpha, max_cache_len=max_cache_len,
-        n_kv_heads=n_kv_heads, rope_theta=rope_theta,
+        n_kv_heads=n_kv_heads, rope_theta=rope_theta, rope_cache=g_rope,
     )
     extra_pre_kvs = []
     if "extra_preludes" in bp:
         for i in range(len(bp["extra_preludes"])):
             g, ekv = _sandwich_prefill_jax(
                 g, bp["extra_preludes"][str(i)], n_heads, alpha, max_cache_len=max_cache_len,
-                n_kv_heads=n_kv_heads, rope_theta=rope_theta,
+                n_kv_heads=n_kv_heads, rope_theta=rope_theta, rope_cache=g_rope,
             )
             extra_pre_kvs.append(ekv)
 
@@ -1863,6 +1886,7 @@ def _backbone_prefill_jax(
                 alpha=alpha, n_heads=n_heads, num_experts=num_experts, top_k=top_k,
                 swa_window=swa_window, prev_state=prev_states[c_idx], prev_probs=prev_probs_list[c_idx],
                 detach_moe_input=detach_moe_input, n_kv_heads=n_kv_heads, rope_theta=rope_theta,
+                swa_rope_cache=g_rope,
             )
             loop_caches.append(l_cache)
             prev_states[c_idx] = g_in
@@ -1870,14 +1894,14 @@ def _backbone_prefill_jax(
 
     g, post_kv = _sandwich_prefill_jax(
         g, bp["postlude"], n_heads, alpha, max_cache_len=max_cache_len,
-        n_kv_heads=n_kv_heads, rope_theta=rope_theta,
+        n_kv_heads=n_kv_heads, rope_theta=rope_theta, rope_cache=g_rope,
     )
     extra_post_kvs = []
     if "extra_postludes" in bp:
         for i in range(len(bp["extra_postludes"])):
             g, ekv = _sandwich_prefill_jax(
                 g, bp["extra_postludes"][str(i)], n_heads, alpha, max_cache_len=max_cache_len,
-                n_kv_heads=n_kv_heads, rope_theta=rope_theta,
+                n_kv_heads=n_kv_heads, rope_theta=rope_theta, rope_cache=g_rope,
             )
             extra_post_kvs.append(ekv)
     g = rms_norm(g, bp["global_out_norm"]["weight"])
@@ -1902,16 +1926,18 @@ def _backbone_step_jax(
     n_kv_heads: int = None,
     rope_theta: float = 10000.0,
 ):
+    head_dim = z_step.shape[-1] // n_heads
+    step_rope = _rope_at_pos_jax(cache["prelude"]["pos"], head_dim, base=rope_theta)
     g, new_pre_kv = _sandwich_step_jax(
         z_step, bp["prelude"], n_heads, alpha, cache["prelude"],
-        n_kv_heads=n_kv_heads, rope_theta=rope_theta,
+        n_kv_heads=n_kv_heads, rope_theta=rope_theta, rope_cs=step_rope,
     )
     new_extra_pre = []
     if "extra_preludes" in bp:
         for i in range(len(bp["extra_preludes"])):
             g, ekv = _sandwich_step_jax(
                 g, bp["extra_preludes"][str(i)], n_heads, alpha, cache["extra_preludes"][i],
-                n_kv_heads=n_kv_heads, rope_theta=rope_theta,
+                n_kv_heads=n_kv_heads, rope_theta=rope_theta, rope_cs=step_rope,
             )
             new_extra_pre.append(ekv)
 
@@ -1935,7 +1961,7 @@ def _backbone_step_jax(
                 g, s_emb, cores_p[c_idx], cores_s[c_idx], cache["loops"][l_idx],
                 alpha=alpha, n_heads=n_heads, top_k=top_k, swa_window=swa_window,
                 prev_state=prev_states[c_idx], prev_probs=prev_probs_list[c_idx],
-                n_kv_heads=n_kv_heads, rope_theta=rope_theta,
+                n_kv_heads=n_kv_heads, rope_theta=rope_theta, swa_rope_cs=step_rope,
             )
             new_loop_caches.append(new_lc)
             prev_states[c_idx] = g_in
@@ -1943,14 +1969,14 @@ def _backbone_step_jax(
 
     g, new_post_kv = _sandwich_step_jax(
         g, bp["postlude"], n_heads, alpha, cache["postlude"],
-        n_kv_heads=n_kv_heads, rope_theta=rope_theta,
+        n_kv_heads=n_kv_heads, rope_theta=rope_theta, rope_cs=step_rope,
     )
     new_extra_post = []
     if "extra_postludes" in bp:
         for i in range(len(bp["extra_postludes"])):
             g, ekv = _sandwich_step_jax(
                 g, bp["extra_postludes"][str(i)], n_heads, alpha, cache["extra_postludes"][i],
-                n_kv_heads=n_kv_heads, rope_theta=rope_theta,
+                n_kv_heads=n_kv_heads, rope_theta=rope_theta, rope_cs=step_rope,
             )
             new_extra_post.append(ekv)
     g = rms_norm(g, bp["global_out_norm"]["weight"])
@@ -1971,6 +1997,7 @@ def _hnet_stage_prefill_jax(
     max_in_len: int,
     alpha: jax.Array,
     max_cache_len: int = None,
+    max_new_chunks: int = None,
 ):
     B, L, _ = x.shape
     num_stages = len(cfg.target_ratios)
@@ -2010,10 +2037,16 @@ def _hnet_stage_prefill_jax(
         o_inner, inner_cache = _hnet_stage_prefill_jax(
             z_sel, sp["inner"], backbone_state, cfg,
             stage_idx=stage_idx + 1, max_in_len=inner_max_len, alpha=alpha,
-            max_cache_len=max_cache_len,
+            max_cache_len=max_cache_len, max_new_chunks=max_new_chunks,
         )
     else:
-        inner_cap = max(z_sel.shape[1] + 64, int(max_cache_len) if max_cache_len is not None else m_cap)
+        if max_cache_len is not None:
+            inner_cap = max(z_sel.shape[1] + 64, int(max_cache_len))
+        elif max_new_chunks is not None:
+            needed = max(z_sel.shape[1] + int(max_new_chunks) + 16, 128)
+            inner_cap = 1 << (needed - 1).bit_length()
+        else:
+            inner_cap = max(z_sel.shape[1] + 64, m_cap)
         o_inner, inner_cache = _backbone_prefill_jax(
             z_sel, sp["inner"], backbone_state, alpha=alpha,
             n_heads=cfg.n_heads, num_experts=cfg.num_experts, top_k=cfg.top_k,
@@ -2139,6 +2172,7 @@ def prefill_v2_jax(
     idx: jnp.ndarray,
     alpha: jax.Array = 0.0,
     max_cache_chunks: int = None,
+    max_new_chunks: int = None,
 ):
     """TAI-SLM v2 olay-güdümlü akışkan prefill (B=1): paralel apply_v2 ile eşdeğerdir."""
     assert idx.ndim == 2 and idx.shape[0] == 1 and idx.shape[1] >= 1
@@ -2147,7 +2181,8 @@ def prefill_v2_jax(
     backbone_state = state["backbone"]
     dec_h, stage_cache = _hnet_stage_prefill_jax(
         h, params["stage"], backbone_state, cfg,
-        stage_idx=0, max_in_len=cfg.seq_len, alpha=alpha_arr, max_cache_len=max_cache_chunks,
+        stage_idx=0, max_in_len=cfg.seq_len, alpha=alpha_arr,
+        max_cache_len=max_cache_chunks, max_new_chunks=max_new_chunks,
     )
     dec_norm = rms_norm(dec_h, params["out_norm"]["weight"])
     logits = _linear(dec_norm, params["lm_head"]["weight"])
@@ -2176,12 +2211,19 @@ def decode_step_v2_jax(
     return logits, new_cache
 
 
-def _sample_next_jax(next_logits: jnp.ndarray, key: jax.Array, temperature: float, top_k: int):
-    scaled = next_logits.astype(jnp.float32) / max(float(temperature), 1e-6)
-    if top_k is not None and top_k < scaled.shape[-1]:
-        top_vals, _ = jax.lax.top_k(scaled, top_k)
-        thresh = top_vals[:, -1:]
-        scaled = jnp.where(scaled < thresh, -jnp.inf, scaled)
+_JAX_GEN_SCAN_CACHE = {}
+
+
+def _sample_next_jax(next_logits: jnp.ndarray, key: jax.Array, temperature, top_k: int):
+    if top_k == 1:
+        return jnp.argmax(next_logits, axis=-1, keepdims=True)
+    temp_f = jnp.maximum(jnp.asarray(temperature, dtype=jnp.float32), 1e-6)
+    if top_k is not None and top_k < next_logits.shape[-1]:
+        top_vals, top_idx = jax.lax.top_k(next_logits, top_k)
+        scaled_k = top_vals.astype(jnp.float32) / temp_f
+        pick = jax.random.categorical(key, scaled_k, axis=-1)[:, None]
+        return jnp.take_along_axis(top_idx, pick, axis=-1)
+    scaled = next_logits.astype(jnp.float32) / temp_f
     return jax.random.categorical(key, scaled, axis=-1)[:, None]
 
 
@@ -2207,27 +2249,58 @@ def generate_jax(
 
     if is_v2 and use_cache and idx.shape[0] == 1:
         cur = idx[:, -cfg.seq_len:]
-        inner_m_cap = cfg.seq_len
-        for r in cfg.target_ratios:
-            inner_m_cap = compute_m_cap(inner_m_cap, r, cap_factor=cfg.cap_factor)
-        max_cache_chunks = max(inner_m_cap, cur.shape[1] + max_new_bytes + 16)
-        logits, cache = prefill_v2_jax(params, state, cfg, cur, alpha=alpha_zero, max_cache_chunks=max_cache_chunks)
+        logits, cache = prefill_v2_jax(
+            params, state, cfg, cur, alpha=alpha_zero, max_new_chunks=max_new_bytes
+        )
 
         key, sk = jax.random.split(key)
         next_b = _sample_next_jax(logits[:, -1, :], sk, temperature, top_k).astype(idx.dtype)
-        gen_toks = [next_b]
+        if max_new_bytes == 1:
+            return jnp.concatenate([idx, next_b], axis=1)
 
-        @jax.jit
-        def _decode_and_sample(p, s, tok, c, k_in):
-            step_logits, new_c = decode_step_v2_jax(p, s, cfg, tok, c, alpha=alpha_zero)
-            k_out, subk = jax.random.split(k_in)
-            nxt = _sample_next_jax(step_logits[:, -1, :], subk, temperature, top_k).astype(tok.dtype)
-            return nxt, new_c, k_out
+        n_steps = max_new_bytes - 1
+        out_cap = 1 << max(6, (n_steps - 1).bit_length())
+        top_k_key = int(top_k) if (top_k is not None and top_k < cfg.vocab_size) else 0
+        cfg_key = tuple(sorted(
+            (k, tuple(v) if isinstance(v, (list, tuple)) else v) for k, v in cfg.to_dict().items()
+        ))
+        c_ptr = cache["inner"]
+        while isinstance(c_ptr, dict) and "inner" in c_ptr:
+            c_ptr = c_ptr["inner"]
+        inner_cap = int(c_ptr["prelude"]["k"].shape[1])
+        scan_key = (cfg_key, inner_cap, out_cap, top_k_key)
+        scan_fn = _JAX_GEN_SCAN_CACHE.get(scan_key)
+        if scan_fn is None:
+            tk_arg = top_k_key if top_k_key > 0 else None
+            cfg_static = cfg
+            out_cap_static = out_cap
 
-        for _ in range(max_new_bytes - 1):
-            next_b, cache, key = _decode_and_sample(params, state, next_b, cache, key)
-            gen_toks.append(next_b)
-        return jnp.concatenate([idx] + gen_toks, axis=1)
+            @jax.jit
+            def _fori_decode(p, s, tok0, init_c, rng_key, n_steps_arr, temp_arr):
+                out_buf = jnp.zeros((1, out_cap_static), dtype=tok0.dtype)
+
+                def _body(i, carry):
+                    tok_cur, c_cur, k_cur, buf = carry
+                    k_next, subkey = jax.random.split(k_cur)
+                    step_lg, new_c = decode_step_v2_jax(p, s, cfg_static, tok_cur, c_cur, alpha=alpha_zero)
+                    nxt = _sample_next_jax(step_lg[:, -1, :], subkey, temp_arr, tk_arg).astype(tok_cur.dtype)
+                    buf = buf.at[:, i].set(nxt[:, 0])
+                    return (nxt, new_c, k_next, buf)
+
+                _, _, _, buf = jax.lax.fori_loop(0, n_steps_arr, _body, (tok0, init_c, rng_key, out_buf))
+                return buf
+
+            if len(_JAX_GEN_SCAN_CACHE) >= 8:
+                oldest = next(iter(_JAX_GEN_SCAN_CACHE))
+                del _JAX_GEN_SCAN_CACHE[oldest]
+            _JAX_GEN_SCAN_CACHE[scan_key] = _fori_decode
+            scan_fn = _fori_decode
+
+        n_steps_arr = jnp.asarray(n_steps, dtype=jnp.int32)
+        temp_arr = jnp.asarray(max(float(temperature), 1e-6), dtype=jnp.float32)
+        buf = scan_fn(params, state, next_b, cache, key, n_steps_arr, temp_arr)
+        gen_tail = buf[:, :n_steps]
+        return jnp.concatenate([idx, next_b, gen_tail], axis=1)
 
     @jax.jit
     def _step_logits(p, s, cur):

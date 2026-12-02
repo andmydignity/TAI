@@ -1899,3 +1899,882 @@ class BF16SRMuonHybrid(torch.optim.Optimizer):
                     p_idx * 9176 + 777,
                     USE_SR=self.use_sr,
                 )
+
+
+# =========================================================
+# 10. TRITON KERNELS: Fused QKV->QK-RMSNorm->RoPE, HeadGate->Transpose, ShortConv Step, MoE Single Step
+# =========================================================
+@triton.jit
+def _qkv_norm_rope_fwd_kernel(
+    QKV_ptr, QW_ptr, KW_ptr, COS_ptr, SIN_ptr, POS_ptr,
+    Q_ptr, K_ptr, V_ptr, RSTD_ptr,
+    B, S, MAX_SEQ,
+    stride_qkv_b, stride_qkv_s,
+    stride_qb, stride_qh, stride_qs, stride_qd,
+    stride_kb, stride_kh, stride_ks, stride_kd,
+    stride_vb, stride_vh, stride_vs, stride_vd,
+    stride_cos_s, stride_rb, stride_rs, stride_rh,
+    H_Q: tl.constexpr,
+    H_KV: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    ROT_HALF: tl.constexpr,
+    PASS_DIM: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_HALF: tl.constexpr,
+    BLOCK_PASS: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    HAS_NORM: tl.constexpr,
+    HAS_POS_OFFSET: tl.constexpr,
+    SAVE_RSTD: tl.constexpr,
+    EPS: tl.constexpr,
+):
+    pid_bs = tl.program_id(0)
+    h_idx = tl.program_id(1)
+    n_s_blocks = tl.cdiv(S, BLOCK_S)
+    b = pid_bs // n_s_blocks
+    s_start = (pid_bs % n_s_blocks) * BLOCK_S
+    offs_s = s_start + tl.arange(0, BLOCK_S)
+    s_mask = offs_s < S
+
+    if h_idx >= H_Q + H_KV:
+        v_h = h_idx - H_Q - H_KV
+        src_col_off = (H_Q + H_KV + v_h) * HEAD_DIM
+        offs_d = tl.arange(0, BLOCK_D)
+        d_mask = offs_d < HEAD_DIM
+        m = s_mask[:, None] & d_mask[None, :]
+        src = tl.load(
+            QKV_ptr + b * stride_qkv_b + offs_s[:, None] * stride_qkv_s + src_col_off + offs_d[None, :],
+            mask=m, other=0.0,
+        )
+        tl.store(
+            V_ptr + b * stride_vb + v_h * stride_vh + offs_s[:, None] * stride_vs + offs_d[None, :],
+            src, mask=m,
+        )
+        return
+
+    is_q = h_idx < H_Q
+    local_h = h_idx if is_q else (h_idx - H_Q)
+    src_col_off = h_idx * HEAD_DIM
+
+    offs_r = tl.arange(0, BLOCK_HALF)
+    r_mask = offs_r < ROT_HALF
+    m_r = s_mask[:, None] & r_mask[None, :]
+
+    if ROT_HALF > 0:
+        x1 = tl.load(
+            QKV_ptr + b * stride_qkv_b + offs_s[:, None] * stride_qkv_s + src_col_off + offs_r[None, :],
+            mask=m_r, other=0.0,
+        ).to(tl.float32)
+        x2 = tl.load(
+            QKV_ptr + b * stride_qkv_b + offs_s[:, None] * stride_qkv_s + src_col_off + ROT_HALF + offs_r[None, :],
+            mask=m_r, other=0.0,
+        ).to(tl.float32)
+    else:
+        x1 = tl.zeros((BLOCK_S, BLOCK_HALF), dtype=tl.float32)
+        x2 = tl.zeros((BLOCK_S, BLOCK_HALF), dtype=tl.float32)
+
+    if PASS_DIM > 0:
+        offs_p = tl.arange(0, BLOCK_PASS)
+        p_mask = offs_p < PASS_DIM
+        m_p = s_mask[:, None] & p_mask[None, :]
+        rot_dim: tl.constexpr = 2 * ROT_HALF
+        xp = tl.load(
+            QKV_ptr + b * stride_qkv_b + offs_s[:, None] * stride_qkv_s + src_col_off + rot_dim + offs_p[None, :],
+            mask=m_p, other=0.0,
+        ).to(tl.float32)
+    else:
+        offs_p = tl.arange(0, 1)
+        m_p = s_mask[:, None] & False
+        xp = tl.zeros((BLOCK_S, 1), dtype=tl.float32)
+
+    if HAS_NORM:
+        ss = tl.sum(x1 * x1, axis=1) + tl.sum(x2 * x2, axis=1)
+        if PASS_DIM > 0:
+            ss = ss + tl.sum(xp * xp, axis=1)
+        rstd = tl.math.rsqrt(ss / HEAD_DIM + EPS)
+        if SAVE_RSTD:
+            tl.store(
+                RSTD_ptr + b * stride_rb + offs_s * stride_rs + h_idx * stride_rh,
+                rstd, mask=s_mask,
+            )
+        w_ptr = QW_ptr if is_q else KW_ptr
+        if ROT_HALF > 0:
+            w1 = tl.load(w_ptr + offs_r, mask=r_mask, other=0.0).to(tl.float32)
+            w2 = tl.load(w_ptr + ROT_HALF + offs_r, mask=r_mask, other=0.0).to(tl.float32)
+            x1 = (x1 * rstd[:, None]) * w1[None, :]
+            x2 = (x2 * rstd[:, None]) * w2[None, :]
+        if PASS_DIM > 0:
+            rot_dim_c: tl.constexpr = 2 * ROT_HALF
+            wp = tl.load(w_ptr + rot_dim_c + offs_p, mask=offs_p < PASS_DIM, other=0.0).to(tl.float32)
+            xp = (xp * rstd[:, None]) * wp[None, :]
+
+    if ROT_HALF > 0:
+        if HAS_POS_OFFSET:
+            pos_off = tl.load(POS_ptr).to(tl.int32)
+            pos = tl.minimum(pos_off + offs_s, MAX_SEQ - 1)
+        else:
+            pos = tl.minimum(offs_s, MAX_SEQ - 1)
+        c = tl.load(COS_ptr + pos[:, None] * stride_cos_s + offs_r[None, :], mask=m_r, other=1.0).to(tl.float32)
+        sn = tl.load(SIN_ptr + pos[:, None] * stride_cos_s + offs_r[None, :], mask=m_r, other=0.0).to(tl.float32)
+        y1 = x1 * c - x2 * sn
+        y2 = x1 * sn + x2 * c
+
+    out_dt = QKV_ptr.dtype.element_ty
+    if is_q:
+        q_base = Q_ptr + b * stride_qb + local_h * stride_qh
+        if ROT_HALF > 0:
+            tl.store(q_base + offs_s[:, None] * stride_qs + offs_r[None, :] * stride_qd, y1.to(out_dt), mask=m_r)
+            tl.store(q_base + offs_s[:, None] * stride_qs + (ROT_HALF + offs_r[None, :]) * stride_qd, y2.to(out_dt), mask=m_r)
+        if PASS_DIM > 0:
+            rot_dim_p: tl.constexpr = 2 * ROT_HALF
+            tl.store(q_base + offs_s[:, None] * stride_qs + (rot_dim_p + offs_p[None, :]) * stride_qd, xp.to(out_dt), mask=m_p)
+    else:
+        k_base = K_ptr + b * stride_kb + local_h * stride_kh
+        if ROT_HALF > 0:
+            tl.store(k_base + offs_s[:, None] * stride_ks + offs_r[None, :] * stride_kd, y1.to(out_dt), mask=m_r)
+            tl.store(k_base + offs_s[:, None] * stride_ks + (ROT_HALF + offs_r[None, :]) * stride_kd, y2.to(out_dt), mask=m_r)
+        if PASS_DIM > 0:
+            rot_dim_p2: tl.constexpr = 2 * ROT_HALF
+            tl.store(k_base + offs_s[:, None] * stride_ks + (rot_dim_p2 + offs_p[None, :]) * stride_kd, xp.to(out_dt), mask=m_p)
+
+
+@triton.jit
+def _qkv_norm_rope_bwd_kernel(
+    DQ_ptr, DK_ptr, DV_ptr, QKV_ptr, QW_ptr, KW_ptr, COS_ptr, SIN_ptr, RSTD_ptr,
+    DQKV_ptr, DWQ_ptr, DWK_ptr,
+    B, S, MAX_SEQ,
+    stride_qkv_b, stride_qkv_s,
+    stride_dqb, stride_dqh, stride_dqs, stride_dqd,
+    stride_dkb, stride_dkh, stride_dks, stride_dkd,
+    stride_dvb, stride_dvh, stride_dvs, stride_dvd,
+    stride_cos_s, stride_rb, stride_rs, stride_rh,
+    H_Q: tl.constexpr,
+    H_KV: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    ROT_HALF: tl.constexpr,
+    PASS_DIM: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_HALF: tl.constexpr,
+    BLOCK_PASS: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    HAS_NORM: tl.constexpr,
+    ACCUM_DW: tl.constexpr,
+    EPS: tl.constexpr,
+):
+    pid_bs = tl.program_id(0)
+    h_idx = tl.program_id(1)
+    n_s_blocks = tl.cdiv(S, BLOCK_S)
+    b = pid_bs // n_s_blocks
+    s_start = (pid_bs % n_s_blocks) * BLOCK_S
+    offs_s = s_start + tl.arange(0, BLOCK_S)
+    s_mask = offs_s < S
+
+    if h_idx >= H_Q + H_KV:
+        v_h = h_idx - H_Q - H_KV
+        col_off = (H_Q + H_KV + v_h) * HEAD_DIM
+        offs_d = tl.arange(0, BLOCK_D)
+        d_mask = offs_d < HEAD_DIM
+        m = s_mask[:, None] & d_mask[None, :]
+        dv = tl.load(
+            DV_ptr + b * stride_dvb + v_h * stride_dvh + offs_s[:, None] * stride_dvs + offs_d[None, :],
+            mask=m, other=0.0,
+        )
+        tl.store(
+            DQKV_ptr + b * stride_qkv_b + offs_s[:, None] * stride_qkv_s + col_off + offs_d[None, :],
+            dv, mask=m,
+        )
+        return
+
+    is_q = h_idx < H_Q
+    local_h = h_idx if is_q else (h_idx - H_Q)
+    col_off = h_idx * HEAD_DIM
+
+    offs_r = tl.arange(0, BLOCK_HALF)
+    r_mask = offs_r < ROT_HALF
+    m_r = s_mask[:, None] & r_mask[None, :]
+
+    if ROT_HALF > 0:
+        if is_q:
+            dq_base = DQ_ptr + b * stride_dqb + local_h * stride_dqh
+            dy1 = tl.load(dq_base + offs_s[:, None] * stride_dqs + offs_r[None, :] * stride_dqd, mask=m_r, other=0.0).to(tl.float32)
+            dy2 = tl.load(dq_base + offs_s[:, None] * stride_dqs + (ROT_HALF + offs_r[None, :]) * stride_dqd, mask=m_r, other=0.0).to(tl.float32)
+        else:
+            dk_base = DK_ptr + b * stride_dkb + local_h * stride_dkh
+            dy1 = tl.load(dk_base + offs_s[:, None] * stride_dks + offs_r[None, :] * stride_dkd, mask=m_r, other=0.0).to(tl.float32)
+            dy2 = tl.load(dk_base + offs_s[:, None] * stride_dks + (ROT_HALF + offs_r[None, :]) * stride_dkd, mask=m_r, other=0.0).to(tl.float32)
+        pos = tl.minimum(offs_s, MAX_SEQ - 1)
+        c = tl.load(COS_ptr + pos[:, None] * stride_cos_s + offs_r[None, :], mask=m_r, other=1.0).to(tl.float32)
+        sn = tl.load(SIN_ptr + pos[:, None] * stride_cos_s + offs_r[None, :], mask=m_r, other=0.0).to(tl.float32)
+        g1 = dy1 * c + dy2 * sn
+        g2 = -dy1 * sn + dy2 * c
+    else:
+        g1 = tl.zeros((BLOCK_S, BLOCK_HALF), dtype=tl.float32)
+        g2 = tl.zeros((BLOCK_S, BLOCK_HALF), dtype=tl.float32)
+
+    if PASS_DIM > 0:
+        offs_p = tl.arange(0, BLOCK_PASS)
+        p_mask = offs_p < PASS_DIM
+        m_p = s_mask[:, None] & p_mask[None, :]
+        rot_dim_p: tl.constexpr = 2 * ROT_HALF
+        if is_q:
+            gp = tl.load(
+                DQ_ptr + b * stride_dqb + local_h * stride_dqh + offs_s[:, None] * stride_dqs + (rot_dim_p + offs_p[None, :]) * stride_dqd,
+                mask=m_p, other=0.0,
+            ).to(tl.float32)
+        else:
+            gp = tl.load(
+                DK_ptr + b * stride_dkb + local_h * stride_dkh + offs_s[:, None] * stride_dks + (rot_dim_p + offs_p[None, :]) * stride_dkd,
+                mask=m_p, other=0.0,
+            ).to(tl.float32)
+    else:
+        offs_p = tl.arange(0, 1)
+        p_mask = offs_p < 0
+        m_p = s_mask[:, None] & False
+        gp = tl.zeros((BLOCK_S, 1), dtype=tl.float32)
+
+    if HAS_NORM:
+        rstd = tl.load(RSTD_ptr + b * stride_rb + offs_s * stride_rs + h_idx * stride_rh, mask=s_mask, other=0.0)
+        qkv_base = QKV_ptr + b * stride_qkv_b + offs_s[:, None] * stride_qkv_s + col_off
+        if ROT_HALF > 0:
+            x1 = tl.load(qkv_base + offs_r[None, :], mask=m_r, other=0.0).to(tl.float32)
+            x2 = tl.load(qkv_base + ROT_HALF + offs_r[None, :], mask=m_r, other=0.0).to(tl.float32)
+            xh1 = x1 * rstd[:, None]
+            xh2 = x2 * rstd[:, None]
+            if is_q:
+                w1 = tl.load(QW_ptr + offs_r, mask=r_mask, other=0.0).to(tl.float32)
+                w2 = tl.load(QW_ptr + ROT_HALF + offs_r, mask=r_mask, other=0.0).to(tl.float32)
+            else:
+                w1 = tl.load(KW_ptr + offs_r, mask=r_mask, other=0.0).to(tl.float32)
+                w2 = tl.load(KW_ptr + ROT_HALF + offs_r, mask=r_mask, other=0.0).to(tl.float32)
+            dot = tl.sum(g1 * w1[None, :] * xh1, axis=1) + tl.sum(g2 * w2[None, :] * xh2, axis=1)
+        else:
+            xh1 = tl.zeros((BLOCK_S, BLOCK_HALF), dtype=tl.float32)
+            xh2 = tl.zeros((BLOCK_S, BLOCK_HALF), dtype=tl.float32)
+            w1 = tl.zeros((BLOCK_HALF,), dtype=tl.float32)
+            w2 = tl.zeros((BLOCK_HALF,), dtype=tl.float32)
+            dot = tl.zeros((BLOCK_S,), dtype=tl.float32)
+
+        if PASS_DIM > 0:
+            rot_dim_x: tl.constexpr = 2 * ROT_HALF
+            xp = tl.load(qkv_base + rot_dim_x + offs_p[None, :], mask=m_p, other=0.0).to(tl.float32)
+            xhp = xp * rstd[:, None]
+            if is_q:
+                wp = tl.load(QW_ptr + rot_dim_x + offs_p, mask=p_mask, other=0.0).to(tl.float32)
+            else:
+                wp = tl.load(KW_ptr + rot_dim_x + offs_p, mask=p_mask, other=0.0).to(tl.float32)
+            dot = dot + tl.sum(gp * wp[None, :] * xhp, axis=1)
+
+        inv_d_dot = dot / HEAD_DIM
+        if ROT_HALF > 0:
+            if ACCUM_DW:
+                dw1_tile = tl.sum(tl.where(m_r, g1 * xh1, 0.0), axis=0)
+                dw2_tile = tl.sum(tl.where(m_r, g2 * xh2, 0.0), axis=0)
+                if is_q:
+                    tl.atomic_add(DWQ_ptr + offs_r, dw1_tile, mask=r_mask)
+                    tl.atomic_add(DWQ_ptr + ROT_HALF + offs_r, dw2_tile, mask=r_mask)
+                else:
+                    tl.atomic_add(DWK_ptr + offs_r, dw1_tile, mask=r_mask)
+                    tl.atomic_add(DWK_ptr + ROT_HALF + offs_r, dw2_tile, mask=r_mask)
+            g1 = rstd[:, None] * (g1 * w1[None, :] - xh1 * inv_d_dot[:, None])
+            g2 = rstd[:, None] * (g2 * w2[None, :] - xh2 * inv_d_dot[:, None])
+        if PASS_DIM > 0:
+            if ACCUM_DW:
+                rot_dim_w: tl.constexpr = 2 * ROT_HALF
+                dwp_tile = tl.sum(tl.where(m_p, gp * xhp, 0.0), axis=0)
+                if is_q:
+                    tl.atomic_add(DWQ_ptr + rot_dim_w + offs_p, dwp_tile, mask=p_mask)
+                else:
+                    tl.atomic_add(DWK_ptr + rot_dim_w + offs_p, dwp_tile, mask=p_mask)
+            gp = rstd[:, None] * (gp * wp[None, :] - xhp * inv_d_dot[:, None])
+
+    dqkv_base = DQKV_ptr + b * stride_qkv_b + offs_s[:, None] * stride_qkv_s + col_off
+    out_dt = DQKV_ptr.dtype.element_ty
+    if ROT_HALF > 0:
+        tl.store(dqkv_base + offs_r[None, :], g1.to(out_dt), mask=m_r)
+        tl.store(dqkv_base + ROT_HALF + offs_r[None, :], g2.to(out_dt), mask=m_r)
+    if PASS_DIM > 0:
+        rot_dim_o: tl.constexpr = 2 * ROT_HALF
+        tl.store(dqkv_base + rot_dim_o + offs_p[None, :], gp.to(out_dt), mask=m_p)
+
+
+def _qkv_qk_norm_rope_pytorch(
+    qkv: torch.Tensor,
+    q_w: torch.Tensor,
+    k_w: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    n_heads: int,
+    n_kv_heads: int,
+    partial_ratio: float = 1.0,
+    eps: float = 1e-6,
+    pos_offset: torch.Tensor = None,
+):
+    B, S, total_dim = qkv.shape
+    head_dim = total_dim // (n_heads + 2 * n_kv_heads)
+    q_dim = n_heads * head_dim
+    kv_dim = n_kv_heads * head_dim
+    q, k, v = qkv.split([q_dim, kv_dim, kv_dim], dim=-1)
+    q = q.view(B, S, n_heads, head_dim).transpose(1, 2)
+    k = k.view(B, S, n_kv_heads, head_dim).transpose(1, 2)
+    v = v.view(B, S, n_kv_heads, head_dim).transpose(1, 2)
+    if q_w is not None:
+        qw = q_w if q_w.dtype == q.dtype else q_w.to(q.dtype)
+        kw = k_w if k_w.dtype == k.dtype else k_w.to(k.dtype)
+        q = torch.nn.functional.rms_norm(q, (head_dim,), qw, eps)
+        k = torch.nn.functional.rms_norm(k, (head_dim,), kw, eps)
+
+    rot_dim = (int(head_dim * partial_ratio) // 2) * 2
+    if rot_dim > 0:
+        half = rot_dim // 2
+        max_seq = cos.size(2)
+        if pos_offset is not None:
+            r_idx = (pos_offset + torch.arange(S, device=q.device, dtype=pos_offset.dtype)).clamp(max=max_seq - 1)
+            c = cos.index_select(2, r_idx)[:, :, :, :half].to(q.dtype)
+            sn = sin.index_select(2, r_idx)[:, :, :, :half].to(q.dtype)
+        else:
+            c = cos[:, :, :S, :half].to(q.dtype)
+            sn = sin[:, :, :S, :half].to(q.dtype)
+
+        def _rot(t):
+            t_r = t[..., :rot_dim]
+            t1, t2 = t_r[..., :half], t_r[..., half:]
+            o = torch.cat([t1 * c - t2 * sn, t1 * sn + t2 * c], dim=-1)
+            return torch.cat([o, t[..., rot_dim:]], dim=-1) if rot_dim < head_dim else o
+
+        q = _rot(q)
+        k = _rot(k)
+    return q, k, v
+
+
+def _run_qkv_norm_rope_fwd(
+    qkv: torch.Tensor,
+    q_w: torch.Tensor,
+    k_w: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    n_heads: int,
+    n_kv_heads: int,
+    partial_ratio: float,
+    eps: float,
+    need_save_rstd: bool,
+    pos_offset: torch.Tensor = None,
+):
+    qkv_c = qkv.contiguous()
+    B, S, total_dim = qkv_c.shape
+    head_dim = total_dim // (n_heads + 2 * n_kv_heads)
+    rot_dim = (int(head_dim * partial_ratio) // 2) * 2
+    rot_half = rot_dim // 2
+    pass_dim = head_dim - rot_dim
+
+    q = torch.empty((B, S, n_heads, head_dim), device=qkv.device, dtype=qkv.dtype).transpose(1, 2)
+    k = torch.empty((B, S, n_kv_heads, head_dim), device=qkv.device, dtype=qkv.dtype).transpose(1, 2)
+    v = torch.empty((B, S, n_kv_heads, head_dim), device=qkv.device, dtype=qkv.dtype).transpose(1, 2)
+
+    has_norm = q_w is not None
+    if need_save_rstd and has_norm:
+        rstd = torch.empty((B, S, n_heads + n_kv_heads), device=qkv.device, dtype=torch.float32)
+        s_rb, s_rs, s_rh = rstd.stride(0), rstd.stride(1), rstd.stride(2)
+        save_rstd = True
+    else:
+        rstd = q
+        s_rb, s_rs, s_rh = 0, 0, 0
+        save_rstd = False
+
+    qw_c = q_w.contiguous() if has_norm else q
+    kw_c = k_w.contiguous() if has_norm else k
+    cos_c = cos if cos.stride(3) == 1 else cos.contiguous()
+    sin_c = sin if sin.stride(3) == 1 else sin.contiguous()
+    has_pos = pos_offset is not None
+    pos_in = pos_offset if has_pos else qkv_c
+
+    block_s = 1 if S == 1 else (64 if S >= 64 else 16)
+    block_half = triton.next_power_of_2(max(1, rot_half))
+    block_pass = triton.next_power_of_2(max(1, pass_dim))
+    block_d = triton.next_power_of_2(head_dim)
+    n_warps = 2 if (block_s == 1 and head_dim <= 64) else 4
+    grid = (B * triton.cdiv(S, block_s), n_heads + 2 * n_kv_heads)
+
+    _qkv_norm_rope_fwd_kernel[grid](
+        qkv_c, qw_c, kw_c, cos_c, sin_c, pos_in,
+        q, k, v, rstd,
+        B, S, cos_c.size(2),
+        qkv_c.stride(0), qkv_c.stride(1),
+        q.stride(0), q.stride(1), q.stride(2), q.stride(3),
+        k.stride(0), k.stride(1), k.stride(2), k.stride(3),
+        v.stride(0), v.stride(1), v.stride(2), v.stride(3),
+        cos_c.stride(2), s_rb, s_rs, s_rh,
+        H_Q=n_heads, H_KV=n_kv_heads, HEAD_DIM=head_dim,
+        ROT_HALF=rot_half, PASS_DIM=pass_dim,
+        BLOCK_S=block_s, BLOCK_HALF=block_half, BLOCK_PASS=block_pass, BLOCK_D=block_d,
+        HAS_NORM=has_norm, HAS_POS_OFFSET=has_pos, SAVE_RSTD=save_rstd, EPS=eps,
+        num_warps=n_warps,
+    )
+    meta = (qkv_c, qw_c, kw_c, cos_c, sin_c, rstd if save_rstd else None, head_dim, rot_half, pass_dim, block_d)
+    return q, k, v, meta
+
+
+class TritonQKVQKNormRoPEFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        qkv: torch.Tensor,
+        q_w: torch.Tensor,
+        k_w: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        n_heads: int,
+        n_kv_heads: int,
+        partial_ratio: float,
+        eps: float,
+    ):
+        has_norm = q_w is not None
+        need_save_rstd = has_norm and (ctx.needs_input_grad[0] or ctx.needs_input_grad[1] or ctx.needs_input_grad[2])
+        q, k, v, meta = _run_qkv_norm_rope_fwd(
+            qkv, q_w, k_w, cos, sin, n_heads, n_kv_heads, partial_ratio, eps, need_save_rstd, pos_offset=None
+        )
+        qkv_c, qw_c, kw_c, cos_c, sin_c, rstd, head_dim, rot_half, pass_dim, block_d = meta
+        ctx.save_for_backward(
+            qkv_c if has_norm else None,
+            qw_c if has_norm else None,
+            kw_c if has_norm else None,
+            cos_c if rot_half > 0 else None,
+            sin_c if rot_half > 0 else None,
+            rstd,
+        )
+        ctx.meta = (n_heads, n_kv_heads, head_dim, rot_half, pass_dim, block_d, has_norm, eps, cos_c.size(2), cos_c.stride(2))
+        return q, k, v
+
+    @staticmethod
+    def backward(ctx, dq, dk, dv):
+        qkv_c, qw_c, kw_c, cos_c, sin_c, rstd = ctx.saved_tensors
+        n_heads, n_kv_heads, head_dim, rot_half, pass_dim, block_d, has_norm, eps, max_seq, stride_cos_s = ctx.meta
+
+        needs_qkv = ctx.needs_input_grad[0]
+        needs_qw = has_norm and ctx.needs_input_grad[1]
+        needs_kw = has_norm and ctx.needs_input_grad[2]
+        if not (needs_qkv or needs_qw or needs_kw):
+            return (None,) * 9
+
+        ref = dq if dq is not None else (dk if dk is not None else dv)
+        B, _, S, _ = ref.shape
+        dq = dq if dq is not None else torch.zeros((B, S, n_heads, head_dim), device=ref.device, dtype=ref.dtype).transpose(1, 2)
+        dk = dk if dk is not None else torch.zeros((B, S, n_kv_heads, head_dim), device=ref.device, dtype=ref.dtype).transpose(1, 2)
+        dv = dv if dv is not None else torch.zeros((B, S, n_kv_heads, head_dim), device=ref.device, dtype=ref.dtype).transpose(1, 2)
+        if dq.stride(-1) != 1:
+            dq = dq.contiguous()
+        if dk.stride(-1) != 1:
+            dk = dk.contiguous()
+        if dv.stride(-1) != 1:
+            dv = dv.contiguous()
+
+        dqkv = torch.empty((B, S, (n_heads + 2 * n_kv_heads) * head_dim), device=ref.device, dtype=ref.dtype)
+        accum_dw = bool(needs_qw or needs_kw)
+        if has_norm:
+            dwq = torch.zeros((head_dim,), device=ref.device, dtype=torch.float32) if accum_dw else dqkv
+            dwk = torch.zeros((head_dim,), device=ref.device, dtype=torch.float32) if accum_dw else dqkv
+            qkv_in = qkv_c
+            s_qkv_b, s_qkv_s = qkv_in.stride(0), qkv_in.stride(1)
+            qw_in, kw_in = qw_c, kw_c
+            r_in = rstd
+            s_rb, s_rs, s_rh = rstd.stride(0), rstd.stride(1), rstd.stride(2)
+        else:
+            dwq = dwk = qkv_in = qw_in = kw_in = r_in = dqkv
+            s_qkv_b, s_qkv_s = dqkv.stride(0), dqkv.stride(1)
+            s_rb = s_rs = s_rh = 0
+
+        cos_in = cos_c if cos_c is not None else dqkv
+        sin_in = sin_c if sin_c is not None else dqkv
+
+        block_s = 1 if S == 1 else (64 if S >= 64 else 16)
+        block_half = triton.next_power_of_2(max(1, rot_half))
+        block_pass = triton.next_power_of_2(max(1, pass_dim))
+        n_warps = 2 if (block_s == 1 and head_dim <= 64) else 4
+        grid = (B * triton.cdiv(S, block_s), n_heads + 2 * n_kv_heads)
+
+        _qkv_norm_rope_bwd_kernel[grid](
+            dq, dk, dv, qkv_in, qw_in, kw_in, cos_in, sin_in, r_in,
+            dqkv, dwq, dwk,
+            B, S, max_seq,
+            s_qkv_b, s_qkv_s,
+            dq.stride(0), dq.stride(1), dq.stride(2), dq.stride(3),
+            dk.stride(0), dk.stride(1), dk.stride(2), dk.stride(3),
+            dv.stride(0), dv.stride(1), dv.stride(2), dv.stride(3),
+            stride_cos_s, s_rb, s_rs, s_rh,
+            H_Q=n_heads, H_KV=n_kv_heads, HEAD_DIM=head_dim,
+            ROT_HALF=rot_half, PASS_DIM=pass_dim,
+            BLOCK_S=block_s, BLOCK_HALF=block_half, BLOCK_PASS=block_pass, BLOCK_D=block_d,
+            HAS_NORM=has_norm, ACCUM_DW=accum_dw, EPS=eps,
+            num_warps=n_warps,
+        )
+
+        out_dwq = dwq.to(qw_c.dtype) if needs_qw else None
+        out_dwk = dwk.to(kw_c.dtype) if needs_kw else None
+        return dqkv if needs_qkv else None, out_dwq, out_dwk, None, None, None, None, None, None
+
+
+def triton_qkv_qk_norm_rope(
+    qkv: torch.Tensor,
+    q_w: torch.Tensor,
+    k_w: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    n_heads: int,
+    n_kv_heads: int,
+    partial_ratio: float = 1.0,
+    eps: float = 1e-6,
+    pos_offset: torch.Tensor = None,
+):
+    """Fused QKV Split/Transpose + Opsiyonel QK-RMSNorm + Partial/Full RoPE (Training & Streaming)."""
+    total_dim = qkv.size(-1)
+    head_dim = total_dim // (n_heads + 2 * n_kv_heads)
+    if (not qkv.is_cuda) or head_dim > 256:
+        return _qkv_qk_norm_rope_pytorch(
+            qkv, q_w, k_w, cos, sin, n_heads, n_kv_heads, partial_ratio, eps, pos_offset
+        )
+
+    if (pos_offset is not None) or (not torch.is_grad_enabled()):
+        q, k, v, _ = _run_qkv_norm_rope_fwd(
+            qkv, q_w, k_w, cos, sin, n_heads, n_kv_heads, partial_ratio, eps, False, pos_offset=pos_offset
+        )
+        return q, k, v
+
+    return TritonQKVQKNormRoPEFunction.apply(
+        qkv, q_w, k_w, cos, sin, n_heads, n_kv_heads, partial_ratio, eps
+    )
+
+
+@triton.jit
+def _head_gate_transpose_fwd_kernel(
+    ATTN_ptr, GATE_ptr, OUT_ptr,
+    B, S, D_TOTAL,
+    stride_ab, stride_ah, stride_as, stride_ad,
+    stride_gb, stride_gs, stride_gh,
+    stride_ob, stride_os,
+    H: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    pid_bs = tl.program_id(0)
+    h = tl.program_id(1)
+    n_s_blocks = tl.cdiv(S, BLOCK_S)
+    b = pid_bs // n_s_blocks
+    s_start = (pid_bs % n_s_blocks) * BLOCK_S
+    offs_s = s_start + tl.arange(0, BLOCK_S)
+    offs_d = tl.arange(0, BLOCK_D)
+    s_mask = offs_s < S
+    d_mask = offs_d < HEAD_DIM
+    mask = s_mask[:, None] & d_mask[None, :]
+
+    g_log = tl.load(GATE_ptr + b * stride_gb + offs_s * stride_gs + h * stride_gh, mask=s_mask, other=0.0).to(tl.float32)
+    g = tl.sigmoid(g_log)
+    a = tl.load(
+        ATTN_ptr + b * stride_ab + h * stride_ah + offs_s[:, None] * stride_as + offs_d[None, :] * stride_ad,
+        mask=mask, other=0.0,
+    ).to(tl.float32)
+    y = (a * g[:, None]).to(OUT_ptr.dtype.element_ty)
+    tl.store(
+        OUT_ptr + b * stride_ob + offs_s[:, None] * stride_os + h * HEAD_DIM + offs_d[None, :],
+        y, mask=mask,
+    )
+
+
+@triton.jit
+def _head_gate_transpose_bwd_kernel(
+    DOUT_ptr, ATTN_ptr, GATE_ptr, DATTN_ptr, DGATE_ptr,
+    B, S,
+    stride_dob, stride_dos,
+    stride_ab, stride_ah, stride_as, stride_ad,
+    stride_gb, stride_gs, stride_gh,
+    stride_dab, stride_dah, stride_das, stride_dad,
+    stride_dgb, stride_dgs, stride_dgh,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    pid_bs = tl.program_id(0)
+    h = tl.program_id(1)
+    n_s_blocks = tl.cdiv(S, BLOCK_S)
+    b = pid_bs // n_s_blocks
+    s_start = (pid_bs % n_s_blocks) * BLOCK_S
+    offs_s = s_start + tl.arange(0, BLOCK_S)
+    offs_d = tl.arange(0, BLOCK_D)
+    s_mask = offs_s < S
+    d_mask = offs_d < HEAD_DIM
+    mask = s_mask[:, None] & d_mask[None, :]
+
+    g_log = tl.load(GATE_ptr + b * stride_gb + offs_s * stride_gs + h * stride_gh, mask=s_mask, other=0.0).to(tl.float32)
+    g = tl.sigmoid(g_log)
+    dy = tl.load(
+        DOUT_ptr + b * stride_dob + offs_s[:, None] * stride_dos + h * HEAD_DIM + offs_d[None, :],
+        mask=mask, other=0.0,
+    ).to(tl.float32)
+    a = tl.load(
+        ATTN_ptr + b * stride_ab + h * stride_ah + offs_s[:, None] * stride_as + offs_d[None, :] * stride_ad,
+        mask=mask, other=0.0,
+    ).to(tl.float32)
+
+    da = (dy * g[:, None]).to(DATTN_ptr.dtype.element_ty)
+    tl.store(
+        DATTN_ptr + b * stride_dab + h * stride_dah + offs_s[:, None] * stride_das + offs_d[None, :] * stride_dad,
+        da, mask=mask,
+    )
+    dg_val = tl.sum(dy * a, axis=1) * g * (1.0 - g)
+    tl.store(
+        DGATE_ptr + b * stride_dgb + offs_s * stride_dgs + h * stride_dgh,
+        dg_val.to(DGATE_ptr.dtype.element_ty), mask=s_mask,
+    )
+
+
+class TritonHeadGateTransposeFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, attn_out: torch.Tensor, gate_logits: torch.Tensor):
+        B, H, S, head_dim = attn_out.shape
+        out = torch.empty((B, S, H * head_dim), device=attn_out.device, dtype=attn_out.dtype)
+        block_s = 1 if S == 1 else (64 if S >= 64 else 16)
+        block_d = triton.next_power_of_2(head_dim)
+        n_warps = 2 if (block_s == 1 and head_dim <= 64) else 4
+        grid = (B * triton.cdiv(S, block_s), H)
+        _head_gate_transpose_fwd_kernel[grid](
+            attn_out, gate_logits, out,
+            B, S, H * head_dim,
+            attn_out.stride(0), attn_out.stride(1), attn_out.stride(2), attn_out.stride(3),
+            gate_logits.stride(0), gate_logits.stride(1), gate_logits.stride(2),
+            out.stride(0), out.stride(1),
+            H=H, HEAD_DIM=head_dim, BLOCK_S=block_s, BLOCK_D=block_d,
+            num_warps=n_warps,
+        )
+        ctx.save_for_backward(attn_out, gate_logits)
+        return out
+
+    @staticmethod
+    def backward(ctx, dout: torch.Tensor):
+        attn_out, gate_logits = ctx.saved_tensors
+        B, H, S, head_dim = attn_out.shape
+        dout_c = dout.contiguous()
+        d_attn = torch.empty_like(attn_out)
+        d_gate = torch.empty_like(gate_logits)
+        block_s = 1 if S == 1 else (64 if S >= 64 else 16)
+        block_d = triton.next_power_of_2(head_dim)
+        n_warps = 2 if (block_s == 1 and head_dim <= 64) else 4
+        grid = (B * triton.cdiv(S, block_s), H)
+        _head_gate_transpose_bwd_kernel[grid](
+            dout_c, attn_out, gate_logits, d_attn, d_gate,
+            B, S,
+            dout_c.stride(0), dout_c.stride(1),
+            attn_out.stride(0), attn_out.stride(1), attn_out.stride(2), attn_out.stride(3),
+            gate_logits.stride(0), gate_logits.stride(1), gate_logits.stride(2),
+            d_attn.stride(0), d_attn.stride(1), d_attn.stride(2), d_attn.stride(3),
+            d_gate.stride(0), d_gate.stride(1), d_gate.stride(2),
+            HEAD_DIM=head_dim, BLOCK_S=block_s, BLOCK_D=block_d,
+            num_warps=n_warps,
+        )
+        return d_attn if ctx.needs_input_grad[0] else None, d_gate if ctx.needs_input_grad[1] else None
+
+
+def triton_head_gate_transpose(attn_out: torch.Tensor, gate_logits: torch.Tensor) -> torch.Tensor:
+    """Fused sigmoid(gate_logits) * attn_out + (B, H, S, D_h) -> (B, S, D)."""
+    B, H, S, head_dim = attn_out.shape
+    if (not attn_out.is_cuda) or head_dim > 256:
+        gate = torch.sigmoid(gate_logits.float()).to(attn_out.dtype).transpose(1, 2).unsqueeze(-1)
+        return (attn_out * gate).transpose(1, 2).contiguous().view(B, S, H * head_dim)
+    if not torch.is_grad_enabled():
+        out = torch.empty((B, S, H * head_dim), device=attn_out.device, dtype=attn_out.dtype)
+        block_s = 1 if S == 1 else (64 if S >= 64 else 16)
+        block_d = triton.next_power_of_2(head_dim)
+        grid = (B * triton.cdiv(S, block_s), H)
+        _head_gate_transpose_fwd_kernel[grid](
+            attn_out, gate_logits, out,
+            B, S, H * head_dim,
+            attn_out.stride(0), attn_out.stride(1), attn_out.stride(2), attn_out.stride(3),
+            gate_logits.stride(0), gate_logits.stride(1), gate_logits.stride(2),
+            out.stride(0), out.stride(1),
+            H=H, HEAD_DIM=head_dim, BLOCK_S=block_s, BLOCK_D=block_d,
+            num_warps=2 if (block_s == 1 and head_dim <= 64) else 4,
+        )
+        return out
+    return TritonHeadGateTransposeFunction.apply(attn_out, gate_logits)
+
+
+@triton.jit
+def _shortconv_step_k7_inplace_kernel(
+    IN_ptr, HIST_ptr, W_ptr, OUT_ptr,
+    D,
+    stride_hk, stride_hd,
+    stride_wd, stride_wk,
+    BLOCK_D: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs_d = pid * BLOCK_D + tl.arange(0, BLOCK_D)
+    mask = offs_d < D
+
+    v = tl.load(IN_ptr + offs_d, mask=mask, other=0.0).to(tl.float32)
+    g = tl.load(IN_ptr + D + offs_d, mask=mask, other=0.0).to(tl.float32)
+
+    h0 = tl.load(HIST_ptr + 0 * stride_hk + offs_d * stride_hd, mask=mask, other=0.0).to(tl.float32)
+    h1 = tl.load(HIST_ptr + 1 * stride_hk + offs_d * stride_hd, mask=mask, other=0.0).to(tl.float32)
+    h2 = tl.load(HIST_ptr + 2 * stride_hk + offs_d * stride_hd, mask=mask, other=0.0).to(tl.float32)
+    h3 = tl.load(HIST_ptr + 3 * stride_hk + offs_d * stride_hd, mask=mask, other=0.0).to(tl.float32)
+    h4 = tl.load(HIST_ptr + 4 * stride_hk + offs_d * stride_hd, mask=mask, other=0.0).to(tl.float32)
+    h5 = tl.load(HIST_ptr + 5 * stride_hk + offs_d * stride_hd, mask=mask, other=0.0).to(tl.float32)
+
+    w0 = tl.load(W_ptr + offs_d * stride_wd + 0 * stride_wk, mask=mask, other=0.0).to(tl.float32)
+    w1 = tl.load(W_ptr + offs_d * stride_wd + 1 * stride_wk, mask=mask, other=0.0).to(tl.float32)
+    w2 = tl.load(W_ptr + offs_d * stride_wd + 2 * stride_wk, mask=mask, other=0.0).to(tl.float32)
+    w3 = tl.load(W_ptr + offs_d * stride_wd + 3 * stride_wk, mask=mask, other=0.0).to(tl.float32)
+    w4 = tl.load(W_ptr + offs_d * stride_wd + 4 * stride_wk, mask=mask, other=0.0).to(tl.float32)
+    w5 = tl.load(W_ptr + offs_d * stride_wd + 5 * stride_wk, mask=mask, other=0.0).to(tl.float32)
+    w6 = tl.load(W_ptr + offs_d * stride_wd + 6 * stride_wk, mask=mask, other=0.0).to(tl.float32)
+
+    acc = h0 * w6 + h1 * w5 + h2 * w4 + h3 * w3 + h4 * w2 + h5 * w1 + v * w0
+    silu_g = g * tl.sigmoid(g)
+    y = (acc * silu_g).to(OUT_ptr.dtype.element_ty)
+    tl.store(OUT_ptr + offs_d, y, mask=mask)
+
+    hist_dt = HIST_ptr.dtype.element_ty
+    tl.store(HIST_ptr + 0 * stride_hk + offs_d * stride_hd, h1.to(hist_dt), mask=mask)
+    tl.store(HIST_ptr + 1 * stride_hk + offs_d * stride_hd, h2.to(hist_dt), mask=mask)
+    tl.store(HIST_ptr + 2 * stride_hk + offs_d * stride_hd, h3.to(hist_dt), mask=mask)
+    tl.store(HIST_ptr + 3 * stride_hk + offs_d * stride_hd, h4.to(hist_dt), mask=mask)
+    tl.store(HIST_ptr + 4 * stride_hk + offs_d * stride_hd, h5.to(hist_dt), mask=mask)
+    tl.store(HIST_ptr + 5 * stride_hk + offs_d * stride_hd, v.to(hist_dt), mask=mask)
+
+
+@torch.no_grad()
+def triton_shortconv_step_inplace(in_proj_out: torch.Tensor, hist: torch.Tensor, conv_w: torch.Tensor) -> torch.Tensor:
+    """Tek-adım (B=1, S=1) ShortConv k=7 yerinde tampon kaydırma + konvolüsyon + SiLU gate."""
+    B, S, two_D = in_proj_out.shape
+    D = two_D // 2
+    K = conv_w.size(1)
+    if in_proj_out.is_cuda and B == 1 and S == 1 and K == 7:
+        in_c = in_proj_out.contiguous()
+        out = torch.empty((1, 1, D), device=in_c.device, dtype=in_c.dtype)
+        block_d = 128
+        grid = (triton.cdiv(D, block_d),)
+        _shortconv_step_k7_inplace_kernel[grid](
+            in_c, hist, conv_w, out,
+            D,
+            hist.stride(1), hist.stride(2),
+            conv_w.stride(0), conv_w.stride(1),
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+        return out
+
+    v, gate = in_proj_out.chunk(2, dim=-1)
+    if hist.size(1) > 0:
+        window = torch.cat([hist, v], dim=1)
+        hist.copy_(window[:, 1:, :])
+    else:
+        window = v
+    w_rev = conv_w.flip(1).transpose(0, 1).float().unsqueeze(0)
+    acc = (window.float() * w_rev).sum(dim=1, keepdim=True)
+    return (acc * torch.nn.functional.silu(gate.float())).to(in_proj_out.dtype)
+
+
+@triton.jit
+def _moe_step_single_up_kernel(
+    X_ptr, W1_ptr, IDS_ptr, HBUF_ptr,
+    D, H_exp,
+    stride_w1e, stride_w1d, stride_w1h,
+    BLOCK_D: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    k_idx = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    e_idx = tl.load(IDS_ptr + k_idx).to(tl.int64)
+    offs_h = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = offs_h < H_exp
+
+    acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    w1_base = W1_ptr + e_idx * stride_w1e
+    for d_start in range(0, D, BLOCK_D):
+        offs_d = d_start + tl.arange(0, BLOCK_D)
+        d_mask = offs_d < D
+        x_vec = tl.load(X_ptr + offs_d, mask=d_mask, other=0.0).to(tl.float32)
+        w_tile = tl.load(
+            w1_base + offs_d[:, None] * stride_w1d + offs_h[None, :] * stride_w1h,
+            mask=d_mask[:, None] & h_mask[None, :], other=0.0,
+        ).to(tl.float32)
+        acc += tl.sum(x_vec[:, None] * w_tile, axis=0)
+
+    h_val = (acc * tl.sigmoid(acc)).to(HBUF_ptr.dtype.element_ty)
+    tl.store(HBUF_ptr + k_idx * H_exp + offs_h, h_val, mask=h_mask)
+
+
+@triton.jit
+def _moe_step_single_down_kernel(
+    HBUF_ptr, W2_ptr, IDS_ptr, TW_ptr, OUT_ptr,
+    H_exp, D,
+    stride_w2e, stride_w2h, stride_w2d,
+    TOP_K: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    pid_d = tl.program_id(0)
+    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    d_mask = offs_d < D
+
+    out_acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    for k_idx in range(0, TOP_K):
+        e_idx = tl.load(IDS_ptr + k_idx).to(tl.int64)
+        tw = tl.load(TW_ptr + k_idx).to(tl.float32)
+        k_acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        w2_base = W2_ptr + e_idx * stride_w2e
+        for h_start in range(0, H_exp, BLOCK_H):
+            offs_h = h_start + tl.arange(0, BLOCK_H)
+            h_mask = offs_h < H_exp
+            h_vec = tl.load(HBUF_ptr + k_idx * H_exp + offs_h, mask=h_mask, other=0.0).to(tl.float32)
+            w_tile = tl.load(
+                w2_base + offs_h[:, None] * stride_w2h + offs_d[None, :] * stride_w2d,
+                mask=h_mask[:, None] & d_mask[None, :], other=0.0,
+            ).to(tl.float32)
+            k_acc += tl.sum(h_vec[:, None] * w_tile, axis=0)
+        out_acc += tw * k_acc
+
+    tl.store(OUT_ptr + offs_d, out_acc.to(OUT_ptr.dtype.element_ty), mask=d_mask)
+
+
+@torch.no_grad()
+def triton_moe_step_single(
+    x: torch.Tensor,
+    W1: torch.Tensor,
+    W2: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_w: torch.Tensor,
+) -> torch.Tensor:
+    """Tek-adım B=1 S=1 Sparse MoE: seçili uzmanları W1/W2 kopyalamadan doğrudan çarpar."""
+    _, _, D = x.shape
+    K = topk_ids.numel()
+    H_exp = W1.size(2)
+    if x.is_cuda and x.size(0) == 1 and x.size(1) == 1:
+        x_flat = x.reshape(D).contiguous()
+        ids_c = topk_ids.reshape(K).contiguous()
+        tw_c = topk_w.reshape(K).contiguous()
+        h_buf = torch.empty((K, H_exp), device=x.device, dtype=x.dtype)
+        out = torch.empty((1, 1, D), device=x.device, dtype=x.dtype)
+
+        block_h = 64
+        block_d = 64
+        _moe_step_single_up_kernel[(K, triton.cdiv(H_exp, block_h))](
+            x_flat, W1, ids_c, h_buf,
+            D, H_exp,
+            W1.stride(0), W1.stride(1), W1.stride(2),
+            BLOCK_D=block_d, BLOCK_H=block_h,
+            num_warps=4,
+        )
+        _moe_step_single_down_kernel[(triton.cdiv(D, block_d),)](
+            h_buf, W2, ids_c, tw_c, out.reshape(D),
+            H_exp, D,
+            W2.stride(0), W2.stride(1), W2.stride(2),
+            TOP_K=K, BLOCK_H=block_h, BLOCK_D=block_d,
+            num_warps=4,
+        )
+        return out
+
+    W1_sel = W1[topk_ids]
+    W2_sel = W2[topk_ids]
+    x_exp = x[0].unsqueeze(0).expand(K, 1, D)
+    h_exp = torch.nn.functional.silu(torch.bmm(x_exp, W1_sel))
+    y_exp = torch.bmm(h_exp, W2_sel).squeeze(1)
+    return (y_exp * topk_w.unsqueeze(-1)).sum(dim=0).view(1, 1, D)

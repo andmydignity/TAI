@@ -244,10 +244,7 @@ class GlobalBackbone(nn.Module):
                 g_in = g
                 if use_ckpt:
                     g, cur_probs = torch_ckpt(
-                        lambda x_, se_, ps_, pp_, _b=core_blk: _b(
-                            x_, se_, prev_state=ps_, prev_probs=pp_, valid_mask=valid_mask
-                        ),
-                        g, s_emb, prev_states[c_idx], prev_probs_list[c_idx],
+                        core_blk, g, s_emb, prev_states[c_idx], prev_probs_list[c_idx], valid_mask,
                         use_reentrant=False,
                     )
                 else:
@@ -273,9 +270,10 @@ class GlobalBackbone(nn.Module):
     @torch.no_grad()
     def prefill_stream(self, z: torch.Tensor, max_cache_len: int = None):
         g, pre_kv = self.prelude.prefill_with_cache(z, max_cache_len=max_cache_len)
+        shared_rope = (pre_kv["rope_cos"], pre_kv["rope_sin"])
         extra_pre_kvs = []
         for blk in self.extra_preludes:
-            g, ekv = blk.prefill_with_cache(g, max_cache_len=max_cache_len)
+            g, ekv = blk.prefill_with_cache(g, max_cache_len=max_cache_len, shared_rope=shared_rope)
             extra_pre_kvs.append(ekv)
 
         cores = self.all_cores
@@ -288,16 +286,17 @@ class GlobalBackbone(nn.Module):
             for c_idx, core_blk in enumerate(cores):
                 g_in = g
                 g, cur_probs, l_cache = core_blk.prefill_with_cache(
-                    g, s_emb, prev_state=prev_states[c_idx], prev_probs=prev_probs_list[c_idx]
+                    g, s_emb, prev_state=prev_states[c_idx], prev_probs=prev_probs_list[c_idx],
+                    shared_rope=shared_rope,
                 )
                 loop_caches.append(l_cache)
                 prev_states[c_idx] = g_in
                 prev_probs_list[c_idx] = cur_probs
 
-        g, post_kv = self.postlude.prefill_with_cache(g, max_cache_len=max_cache_len)
+        g, post_kv = self.postlude.prefill_with_cache(g, max_cache_len=max_cache_len, shared_rope=shared_rope)
         extra_post_kvs = []
         for blk in self.extra_postludes:
-            g, ekv = blk.prefill_with_cache(g, max_cache_len=max_cache_len)
+            g, ekv = blk.prefill_with_cache(g, max_cache_len=max_cache_len, shared_rope=shared_rope)
             extra_post_kvs.append(ekv)
         g = self.global_out_norm(g)
         cache = {"prelude": pre_kv, "loops": loop_caches, "postlude": post_kv}
@@ -437,7 +436,7 @@ class HNetStage(nn.Module):
         M_b = valid_b.to(torch.int64).sum(dim=1)
 
         # bias=False gereği scatter sonrası enc_to_inner ve gather öncesi inner_to_dec matematiksel olarak özdeştir (2.67x az FLOP!)
-        dst = torch.where(valid_b, m_t, torch.full_like(m_t, cur_cap))
+        dst = torch.where(valid_b, m_t, cur_cap)
         h_buf = h.new_zeros((B, cur_cap + 1, self.d_in))
         h_buf = h_buf.scatter(1, dst.unsqueeze(-1).expand(-1, -1, self.d_in), h)
         z_packed = self.enc_to_inner(h_buf[:, :cur_cap, :])
@@ -495,7 +494,7 @@ class HNetStage(nn.Module):
         return dec_h, stage_ratio_loss + inner_ratio_loss, loop_probs
 
     @torch.no_grad()
-    def prefill_stream(self, x: torch.Tensor, max_cache_len: int = None):
+    def prefill_stream(self, x: torch.Tensor, max_cache_len: int = None, max_new_chunks: int = None):
         B, L, _ = x.shape
         assert B == 1 and L >= 1
 
@@ -524,10 +523,20 @@ class HNetStage(nn.Module):
             inner_cap = max_cache_len
         elif isinstance(self.inner, HNetStage):
             inner_cap = None
+        elif max_new_chunks is not None:
+            needed = z_sel.size(1) + int(max_new_chunks) + 16
+            inner_cap = 1024
+            while inner_cap < needed:
+                inner_cap *= 2
         else:
             inner_cap = self.m_cap
 
-        o_inner, inner_cache = self.inner.prefill_stream(z_sel, max_cache_len=inner_cap)
+        if isinstance(self.inner, HNetStage):
+            o_inner, inner_cache = self.inner.prefill_stream(
+                z_sel, max_cache_len=inner_cap, max_new_chunks=max_new_chunks
+            )
+        else:
+            o_inner, inner_cache = self.inner.prefill_stream(z_sel, max_cache_len=inner_cap)
         o_smooth_all = triton_causal_ema_scan(o_inner, p_sel)
         o_dec_all = self.inner_to_dec(o_smooth_all)
         o_smooth = o_smooth_all[:, -1:, :].float()
@@ -752,11 +761,32 @@ class TAISLMv2(nn.Module):
             self.chunk_mtp_head = None
 
         self.register_buffer("last_chunk_mtp_loss", torch.zeros((), dtype=torch.float32), persistent=False)
+        self._stream_cg_cache = {}
+
+    def _clear_stream_cg_cache(self):
+        if getattr(self, "_stream_cg_cache", None):
+            self._stream_cg_cache.clear()
 
     def _apply(self, fn):
         super()._apply(fn)
         self.last_chunk_mtp_loss = self.last_chunk_mtp_loss.float()
+        self._clear_stream_cg_cache()
         return self
+
+    def train(self, mode: bool = True):
+        self._clear_stream_cg_cache()
+        return super().train(mode)
+
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        self._clear_stream_cg_cache()
+        for m in self.modules():
+            if hasattr(m, "_invalidate_caches"):
+                m._invalidate_caches()
+            if hasattr(m, "_cached_fp4_w"):
+                m._cached_fp4_w = None
+            if hasattr(m, "_cached_conv_w_rev"):
+                m._cached_conv_w_rev = None
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
     @property
     def core(self) -> LoopedCoreBlock:
@@ -789,11 +819,13 @@ class TAISLMv2(nn.Module):
             c.moe.use_dual_stream = enabled
 
     def fold_all(self):
+        self._clear_stream_cg_cache()
         for m in self.modules():
             if isinstance(m, FoldableFFN):
                 m.fold()
 
     def enable_fp4_qad(self, enabled: bool = True):
+        self._clear_stream_cg_cache()
         # ChunkRouter (nn.Linear), lm_head ve RMSNorm otomatik olarak BF16/FP32 kalır!
         for m in self.modules():
             if isinstance(m, QADLinear):
@@ -913,13 +945,15 @@ class TAISLMv2(nn.Module):
         return logits, loss, main_loss, loop_probs
 
     @torch.no_grad()
-    def prefill_stream(self, idx: torch.Tensor, max_cache_chunks: int = None):
+    def prefill_stream(self, idx: torch.Tensor, max_cache_chunks: int = None, max_new_chunks: int = None):
         """Olay-güdümlü akışkan çıkarım (prefill, B=1): paralel forward() ile eşdeğerdir."""
         assert idx.ndim == 2 and idx.size(0) == 1 and idx.size(1) >= 1, (
             f"Streaming inference B=1, S>=1 bekler, gelen: {tuple(idx.shape)}"
         )
         h = self.byte_emb(idx)
-        dec_h, stage_cache = self.stage.prefill_stream(h, max_cache_len=max_cache_chunks)
+        dec_h, stage_cache = self.stage.prefill_stream(
+            h, max_cache_len=max_cache_chunks, max_new_chunks=max_new_chunks
+        )
         logits = self.lm_head(self.out_norm(dec_h))
         return logits, stage_cache
 
@@ -935,12 +969,36 @@ class TAISLMv2(nn.Module):
 
     @staticmethod
     def _sample_from_logits(next_logits: torch.Tensor, temperature: float, top_k: int) -> torch.Tensor:
-        scaled = next_logits.float() / max(float(temperature), 1e-6)
-        if top_k is not None:
-            v, _ = torch.topk(scaled, min(top_k, scaled.size(-1)))
-            scaled[scaled < v[:, [-1]]] = -float("inf")
-        probs = F.softmax(scaled, dim=-1)
+        if top_k == 1:
+            return next_logits.argmax(dim=-1, keepdim=True)
+        inv_temp = 1.0 / max(float(temperature), 1e-6)
+        if top_k is not None and top_k < next_logits.size(-1):
+            v, idx_k = torch.topk(next_logits, top_k, dim=-1)
+            probs = F.softmax(v.float() * inv_temp, dim=-1)
+            return idx_k.gather(-1, torch.multinomial(probs, num_samples=1))
+        probs = F.softmax(next_logits.float() * inv_temp, dim=-1)
         return torch.multinomial(probs, num_samples=1)
+
+    @staticmethod
+    def _copy_stream_cache(dst, src):
+        if isinstance(dst, dict):
+            for k, v in src.items():
+                if k in ("rope_cos", "rope_sin", "arange"):
+                    continue
+                if isinstance(dst[k], torch.Tensor):
+                    dst[k].copy_(v)
+                elif isinstance(dst[k], (dict, list)):
+                    TAISLMv2._copy_stream_cache(dst[k], v)
+                else:
+                    dst[k] = v
+        elif isinstance(dst, list):
+            for i in range(len(dst)):
+                if isinstance(dst[i], torch.Tensor):
+                    dst[i].copy_(src[i])
+                elif isinstance(dst[i], (dict, list)):
+                    TAISLMv2._copy_stream_cache(dst[i], src[i])
+                else:
+                    dst[i] = src[i]
 
     @staticmethod
     def _snapshot_cache(obj):
@@ -967,6 +1025,164 @@ class TAISLMv2(nn.Module):
                 TAISLMv2._restore_cache(dst[i], src[i])
 
     @torch.no_grad()
+    def _capture_stream_cg_entry(
+        self,
+        cache: dict,
+        next_b: torch.Tensor,
+        inv_temp: float,
+        top_k_key: int,
+        stages,
+        dev: torch.device,
+        dt: torch.dtype,
+    ) -> dict:
+        n_stages = len(stages)
+        stage_caches = []
+        c_ptr = cache
+        for _ in range(n_stages):
+            stage_caches.append(c_ptr)
+            c_ptr = c_ptr["inner"]
+        backbone_cache = c_ptr
+
+        static_tok = next_b.clone()
+        static_inv_temp = torch.tensor(inv_temp, device=dev, dtype=torch.float32)
+        static_hs = [torch.empty((1, 1, st.d_in), device=dev, dtype=dt) for st in stages]
+        static_ps = [torch.empty((1, 1), device=dev, dtype=torch.float32) for st in stages]
+        static_is_bnds = [torch.empty((1, 1), device=dev, dtype=torch.bool) for _ in stages]
+        static_logits = torch.empty((1, 1, self.vocab_size), device=dev, dtype=dt)
+
+        def _make_enc_fn(s_idx: int):
+            st = stages[s_idx]
+            sc = stage_caches[s_idx]
+            s_h = static_hs[s_idx]
+            s_p = static_ps[s_idx]
+            s_b = static_is_bnds[s_idx]
+
+            def _fn():
+                if s_idx == 0:
+                    h = self.byte_emb(static_tok)
+                else:
+                    h = stages[s_idx - 1].enc_to_inner(static_hs[s_idx - 1])
+                enc_hists = sc["enc_hists"]
+                for i, blk in enumerate(st.enc_blocks):
+                    h = blk.step_with_state_inplace(h, enc_hists[i])
+                q = F.normalize(st.chunk_router.w_q(h).float(), dim=-1, eps=1e-6)
+                k = F.normalize(st.chunk_router.w_k(h).float(), dim=-1, eps=1e-6)
+                cos_sim = (q * sc["prev_k"]).sum(dim=-1)
+                p_t = (0.5 * (1.0 - cos_sim)).clamp(0.0, 1.0)
+                sc["prev_k"].copy_(k)
+                s_h.copy_(h)
+                s_p.copy_(p_t)
+                s_b.copy_(p_t >= 0.5)
+
+            return _fn
+
+        def _backbone_fn():
+            last_st = stages[-1]
+            last_sc = stage_caches[-1]
+            z_step = last_st.enc_to_inner(static_hs[-1])
+            o_new = self.backbone.step_stream_static(z_step, backbone_cache)
+            w_p = static_ps[-1].unsqueeze(-1)
+            new_sm = w_p * o_new.float() + (1.0 - w_p) * last_sc["o_smooth"]
+            last_sc["o_smooth"].copy_(new_sm)
+            last_sc["o_up_proj"].copy_(last_st.inner_to_dec(new_sm.to(dt)))
+
+        def _make_dec_fn(s_idx: int):
+            st = stages[s_idx]
+            sc = stage_caches[s_idx]
+            s_h = static_hs[s_idx]
+
+            def _fn():
+                dec_h = st.enc_res(s_h) + sc["o_up_proj"]
+                dec_hists = sc["dec_hists"]
+                for i, blk in enumerate(st.dec_blocks):
+                    dec_h = blk.step_with_state_inplace(dec_h, dec_hists[i])
+                if s_idx == 0:
+                    static_logits.copy_(self.lm_head(self.out_norm(dec_h)))
+                    last_lg = static_logits[:, -1, :]
+                    if top_k_key == 1:
+                        static_tok.copy_(last_lg.argmax(dim=-1, keepdim=True))
+                    elif top_k_key > 1:
+                        v, idx_k = torch.topk(last_lg, top_k_key, dim=-1)
+                        probs = F.softmax(v.float() * static_inv_temp, dim=-1)
+                        static_tok.copy_(idx_k.gather(-1, torch.multinomial(probs, num_samples=1)))
+                    else:
+                        probs = F.softmax(last_lg.float() * static_inv_temp, dim=-1)
+                        static_tok.copy_(torch.multinomial(probs, num_samples=1))
+                else:
+                    prev_st = stages[s_idx - 1]
+                    prev_sc = stage_caches[s_idx - 1]
+                    w_p = static_ps[s_idx - 1].unsqueeze(-1)
+                    new_sm = w_p * dec_h.float() + (1.0 - w_p) * prev_sc["o_smooth"]
+                    prev_sc["o_smooth"].copy_(new_sm)
+                    prev_sc["o_up_proj"].copy_(prev_st.inner_to_dec(new_sm.to(dt)))
+
+            return _fn
+
+        enc_fns = [_make_enc_fn(s_idx) for s_idx in range(n_stages)]
+        dec_fns = [_make_dec_fn(s_idx) for s_idx in range(n_stages)]
+
+        saved = self._snapshot_cache(cache)
+        cg_stream = torch.cuda.Stream(device=dev)
+        cg_stream.wait_stream(torch.cuda.current_stream(dev))
+        with torch.cuda.stream(cg_stream):
+            for _ in range(2):
+                for fn in enc_fns:
+                    fn()
+                _backbone_fn()
+                for fn in reversed(dec_fns):
+                    fn()
+        torch.cuda.current_stream(dev).wait_stream(cg_stream)
+        torch.cuda.synchronize(dev)
+
+        g_encs = []
+        for fn in enc_fns:
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=cg_stream):
+                fn()
+            g_encs.append(g)
+        g_backbone = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_backbone, stream=cg_stream):
+            _backbone_fn()
+        g_decs = []
+        for fn in dec_fns:
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=cg_stream):
+                fn()
+            g_decs.append(g)
+        torch.cuda.synchronize(dev)
+
+        self._restore_cache(cache, saved)
+        del saved
+        static_tok.copy_(next_b)
+
+        bnd_counts = [0] * n_stages
+
+        def _run_stage(s_idx: int):
+            g_encs[s_idx].replay()
+            if bool(static_is_bnds[s_idx].item()):
+                bnd_counts[s_idx] += 1
+                if s_idx + 1 < n_stages:
+                    _run_stage(s_idx + 1)
+                else:
+                    g_backbone.replay()
+            g_decs[s_idx].replay()
+
+        return {
+            "cache": cache,
+            "static_tok": static_tok,
+            "static_inv_temp": static_inv_temp,
+            "static_hs": static_hs,
+            "static_ps": static_ps,
+            "static_is_bnds": static_is_bnds,
+            "static_logits": static_logits,
+            "g_encs": g_encs,
+            "g_backbone": g_backbone,
+            "g_decs": g_decs,
+            "bnd_counts": bnd_counts,
+            "run_stage": _run_stage,
+        }
+
+    @torch.no_grad()
     def generate_stream(
         self,
         idx: torch.Tensor,
@@ -991,8 +1207,11 @@ class TAISLMv2(nn.Module):
         stages = self.stages
         n_stages = len(stages)
         use_cg = bool(cuda_graph and idx.is_cuda and n_stages >= 1 and max_new_bytes >= 16)
-        max_cache_chunks = max(stages[-1].m_cap, cur.size(1) + max_new_bytes + 16) if use_cg else None
-        logits, cache = self.prefill_stream(cur, max_cache_chunks=max_cache_chunks)
+        logits, cache = self.prefill_stream(
+            cur,
+            max_cache_chunks=None,
+            max_new_chunks=(max_new_bytes if use_cg else None),
+        )
         pre_tot = cache["total_steps"]
         pre_bnd = cache["boundary_steps"]
 
@@ -1005,152 +1224,61 @@ class TAISLMv2(nn.Module):
             return res
 
         pre_stage_bnds = _collect_stage_bnds(cache)
-
-        gen_tokens = []
         next_b = self._sample_from_logits(logits[:, -1, :], temperature, top_k)
-        gen_tokens.append(next_b)
 
         extra_stage_bnds = None
         if use_cg and max_new_bytes > 1:
             dev = idx.device
             dt = logits.dtype
-            stage_caches = []
             c_ptr = cache
             for _ in range(n_stages):
-                stage_caches.append(c_ptr)
                 c_ptr = c_ptr["inner"]
-            backbone_cache = c_ptr
+            cap_bucket = int(c_ptr["prelude"]["k"].size(2))
+            fp4_flag = bool(self.backbone.prelude.attn.qkv.fp4_qad)
+            top_k_key = int(top_k) if (top_k is not None and top_k < self.vocab_size) else 0
+            inv_temp = 1.0 / max(float(temperature), 1e-6)
+            cg_key = (dev.index or 0, dt, cap_bucket, fp4_flag, top_k_key)
 
-            static_tok = next_b.clone()
-            static_hs = [torch.empty((1, 1, st.d_in), device=dev, dtype=dt) for st in stages]
-            static_ps = [torch.empty((1, 1), device=dev, dtype=torch.float32) for _ in stages]
-            static_is_bnds = [torch.empty((1, 1), device=dev, dtype=torch.bool) for _ in stages]
-            static_logits = torch.empty((1, 1, self.vocab_size), device=dev, dtype=dt)
+            entry = self._stream_cg_cache.pop(cg_key, None)
+            if entry is not None:
+                self._copy_stream_cache(entry["cache"], cache)
+                entry["static_tok"].copy_(next_b)
+                entry["static_inv_temp"].fill_(inv_temp)
+            else:
+                entry = self._capture_stream_cg_entry(
+                    cache, next_b, inv_temp, top_k_key, stages, dev, dt
+                )
+                while len(self._stream_cg_cache) >= 2:
+                    oldest_key = next(iter(self._stream_cg_cache))
+                    del self._stream_cg_cache[oldest_key]
+            self._stream_cg_cache[cg_key] = entry
 
-            def _make_enc_fn(s_idx: int):
-                st = stages[s_idx]
-                sc = stage_caches[s_idx]
-                s_h = static_hs[s_idx]
-                s_p = static_ps[s_idx]
-                s_b = static_is_bnds[s_idx]
+            bnd_counts = entry["bnd_counts"]
+            for s_i in range(n_stages):
+                bnd_counts[s_i] = 0
+            run_stage = entry["run_stage"]
+            s_tok = entry["static_tok"]
 
-                def _fn():
-                    if s_idx == 0:
-                        h = self.byte_emb(static_tok)
-                    else:
-                        h = stages[s_idx - 1].enc_to_inner(static_hs[s_idx - 1])
-                    enc_hists = sc["enc_hists"]
-                    for i, blk in enumerate(st.enc_blocks):
-                        h = blk.step_with_state_inplace(h, enc_hists[i])
-                    q = F.normalize(st.chunk_router.w_q(h).float(), dim=-1, eps=1e-6)
-                    k = F.normalize(st.chunk_router.w_k(h).float(), dim=-1, eps=1e-6)
-                    cos_sim = (q * sc["prev_k"]).sum(dim=-1)
-                    p_t = (0.5 * (1.0 - cos_sim)).clamp(0.0, 1.0)
-                    sc["prev_k"].copy_(k)
-                    s_h.copy_(h)
-                    s_p.copy_(p_t)
-                    s_b.copy_(p_t >= 0.5)
+            out_gen = torch.empty((1, max_new_bytes), device=dev, dtype=idx.dtype)
+            out_gen[:, :1].copy_(next_b)
+            for step_i in range(1, max_new_bytes):
+                run_stage(0)
+                out_gen[:, step_i : step_i + 1].copy_(s_tok)
 
-                return _fn
-
-            def _backbone_fn():
-                last_st = stages[-1]
-                last_sc = stage_caches[-1]
-                z_step = last_st.enc_to_inner(static_hs[-1])
-                o_new = self.backbone.step_stream_static(z_step, backbone_cache)
-                w_p = static_ps[-1].unsqueeze(-1)
-                new_sm = w_p * o_new.float() + (1.0 - w_p) * last_sc["o_smooth"]
-                last_sc["o_smooth"].copy_(new_sm)
-                last_sc["o_up_proj"].copy_(last_st.inner_to_dec(new_sm.to(dt)))
-
-            def _make_dec_fn(s_idx: int):
-                st = stages[s_idx]
-                sc = stage_caches[s_idx]
-                s_h = static_hs[s_idx]
-
-                def _fn():
-                    dec_h = st.enc_res(s_h) + sc["o_up_proj"]
-                    dec_hists = sc["dec_hists"]
-                    for i, blk in enumerate(st.dec_blocks):
-                        dec_h = blk.step_with_state_inplace(dec_h, dec_hists[i])
-                    if s_idx == 0:
-                        static_logits.copy_(self.lm_head(self.out_norm(dec_h)))
-                    else:
-                        prev_st = stages[s_idx - 1]
-                        prev_sc = stage_caches[s_idx - 1]
-                        w_p = static_ps[s_idx - 1].unsqueeze(-1)
-                        new_sm = w_p * dec_h.float() + (1.0 - w_p) * prev_sc["o_smooth"]
-                        prev_sc["o_smooth"].copy_(new_sm)
-                        prev_sc["o_up_proj"].copy_(prev_st.inner_to_dec(new_sm.to(dt)))
-
-                return _fn
-
-            enc_fns = [_make_enc_fn(s_idx) for s_idx in range(n_stages)]
-            dec_fns = [_make_dec_fn(s_idx) for s_idx in range(n_stages)]
-
-            saved = self._snapshot_cache(cache)
-            cg_stream = torch.cuda.Stream(device=dev)
-            cg_stream.wait_stream(torch.cuda.current_stream(dev))
-            with torch.cuda.stream(cg_stream):
-                for _ in range(2):
-                    for fn in enc_fns:
-                        fn()
-                    _backbone_fn()
-                    for fn in reversed(dec_fns):
-                        fn()
-            torch.cuda.current_stream(dev).wait_stream(cg_stream)
-            torch.cuda.synchronize(dev)
-
-            g_encs = []
-            for fn in enc_fns:
-                g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g, stream=cg_stream):
-                    fn()
-                g_encs.append(g)
-            g_backbone = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g_backbone, stream=cg_stream):
-                _backbone_fn()
-            g_decs = []
-            for fn in dec_fns:
-                g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g, stream=cg_stream):
-                    fn()
-                g_decs.append(g)
-            torch.cuda.synchronize(dev)
-
-            self._restore_cache(cache, saved)
-            del saved
-
-            bnd_counts = [0] * n_stages
-
-            def _run_stage(s_idx: int):
-                g_encs[s_idx].replay()
-                if bool(static_is_bnds[s_idx].item()):
-                    bnd_counts[s_idx] += 1
-                    if s_idx + 1 < n_stages:
-                        _run_stage(s_idx + 1)
-                    else:
-                        g_backbone.replay()
-                g_decs[s_idx].replay()
-
-            for _ in range(max_new_bytes - 1):
-                static_tok.copy_(next_b)
-                _run_stage(0)
-                next_b = self._sample_from_logits(static_logits[:, -1, :], temperature, top_k)
-                gen_tokens.append(next_b)
-
+            out = torch.cat([idx, out_gen], dim=1)
             bnd_dec = bnd_counts[0]
-            extra_stage_bnds = bnd_counts
+            extra_stage_bnds = list(bnd_counts)
             tot = pre_tot + (max_new_bytes - 1)
             bnd = pre_bnd + bnd_dec
             dec_tot = max_new_bytes - 1
             dec_bnd = bnd_dec
-            del g_encs, g_backbone, g_decs
         else:
+            gen_tokens = [next_b]
             for _ in range(max_new_bytes - 1):
                 step_logits = self.decode_step(next_b, cache)
                 next_b = self._sample_from_logits(step_logits[:, -1, :], temperature, top_k)
                 gen_tokens.append(next_b)
+            out = torch.cat([idx] + gen_tokens, dim=1)
             tot = cache["total_steps"]
             bnd = cache["boundary_steps"]
             dec_tot = tot - pre_tot
@@ -1158,7 +1286,6 @@ class TAISLMv2(nn.Module):
             end_stage_bnds = _collect_stage_bnds(cache)
             extra_stage_bnds = [e - p for e, p in zip(end_stage_bnds, pre_stage_bnds)]
 
-        out = torch.cat([idx] + gen_tokens, dim=1)
         if return_stats:
             stats = {
                 "total_bytes": tot,

@@ -167,17 +167,17 @@ Triton'da birleşik `triton_causal_ema_scan` (adjoint backward ile), JAX'ta $O(\
 
 | Alan | PyTorch / Triton ([kernels.py](tai_slm/kernels.py), [model_v2.py](tai_slm/model_v2.py)) | Saf JAX / XLA ([jax_slm.py](tai_slm/jax_slm.py)) |
 | :--- | :--- | :--- |
-| **Sparse MoE** | Coalesced `dW` + **Right-Pad Trash Bucket `E`** (`valid_mask=False` → %0 FLOP) | `jax.lax.ragged_dot` + **Right-Pad Trash Bucket `E`** (`%0` pad FLOP) |
-| **ShortConv (`k=7`)** | Zero-copy strided Fwd/Bwd + `SPLIT_S=256` paralel `dW` | Tek çağrı `jax.lax.conv_general_dilated` |
-| **Plain 2L-FFN** | `triton_plain_2l_ffn` (SiLU backward recompute, `h1` saklanmaz) | `jax.checkpoint(..., dots_with_no_batch_dims_saveable)` |
-| **ChunkRouter** | `triton_cosine_boundary_prob` (birleşik FP32 kosinüs norm) | FP32 vektörel kosinüs + ortak `build_rope_cache` |
+| **Sparse MoE** | Coalesced `dW` + **Right-Pad Trash Bucket `E`** (`valid_mask=False` → %0 FLOP) + **`triton_moe_step_single`** (`B=1,S=1` GEMV) | `jax.lax.ragged_dot` + **Right-Pad Trash Bucket `E`** (`%0` pad FLOP) |
+| **ShortConv (`k=7`)** | Zero-copy strided Fwd/Bwd + `SPLIT_S=256` paralel `dW` + **`triton_shortconv_step_inplace`** (ring kaydırma+conv+SiLU) | Tek çağrı `jax.lax.conv_general_dilated` |
+| **Plain 2L-FFN** | `triton_plain_2l_ffn` (SiLU backward recompute, `h1` saklanmaz) | `jax.checkpoint(..., dots_with_no_batch_dims_saveable)` (`grad_checkpoint` açıkken iç FFN çift-remat atlanır) |
+| **ChunkRouter** | `triton_cosine_boundary_prob` (birleşik FP32 kosinüs norm) + `torch.where` Zero-Sync compaction | FP32 vektörel kosinüs + ortak `build_rope_cache` |
 | **MoE Router** | Zero-Cat `[W_x, W_s]` ayrımı (`2*D` kopya yok) | Zero-Cat `[W_x, W_s]` ayrımı |
 | **CE & MTP Kayıpları** | `chunked_linear_cross_entropy` (`return_logits=False`, tam `(B,L,256)` yok) | `chunked_linear_ce_jax` (`jax.lax.scan` + `jax.checkpoint`) |
 | **Optimizer** | Multi-tensor pointer-array `BF16SRAdamW` + şekil-gruplu batched `BF16SRMuonHybrid` | Şekil-gruplu toplu `zeropower_via_newtonschulz5_jax` + bit-seviyesi SR |
 | **Eğitim Döngüsü** | Tek/Çift CUDA Graph (`--grad-accum` destekli `graph_micro` + `graph_opt`, `bias_lr_t` cooldown) | Tek `@jax.jit` (`--grad-accum` için `jax.lax.scan`, çok-çekirdekli `all_expert_loads` + `bias_lr` cooldown) |
-| **Activation Checkpointing** | Blok-seviyesi `torch.utils.checkpoint(..., use_reentrant=False)` (`CUDA Graph` uyumlu) | Blok-seviyesi `jax.checkpoint` (`--grad-checkpoint`) |
-| **GQA & QK-Norm** | `SDPA` / `flex_attention(..., enable_gqa=True)` (`head_dim >= 16` koruma) + Q/K `RMSNorm` | `jax.nn.dot_product_attention` sıfır-kopya GQA + Q/K `RMSNorm` |
-| **Streaming Inference** | **Rekürsif N-Aşamalı CUDA Graph (`g_encs`, `g_backbone`, `g_decs` — 1-Stage: 3-graph, 2-Stage: 5-graph)** + **Eval Weight Baking** | Olay-güdümlü `jax.lax.cond` (`b_t == 0` iken atlanır, en iç `m_cap`) |
+| **Activation Checkpointing** | Blok-seviyesi doğrudan `torch_ckpt(blk, ...)` (`use_reentrant=False`, lambda closure yok) | Modül-düzeyi `_jax_local_conv_block_ckpt` + `jax.checkpoint` (çift-remat yok) |
+| **GQA, QK-Norm & Attention** | **`triton_qkv_qk_norm_rope`** (BSHD Fwd+Bwd, `pos_offset` CG, `BLOCK_S=64`) + **`triton_head_gate_transpose`** + `SDPA`/`flex_attention(..., enable_gqa=True)` (`Attn 1.28–1.32×`, `SWA 1.72×`) | `jax.nn.dot_product_attention` sıfır-kopya GQA + Q/K `RMSNorm` + ortak `rope_cos/sin` |
+| **Streaming Inference** | **Kalıcı Sınırlı N-Aşamalı CUDA Graph (`_stream_cg_cache`, max 2)** + **Graf-İçi Örnekleme (in-graph sampling + Gumbel RNG)** + **sıfır-kopya decode** + Eval Weight Baking | Olay-güdümlü `jax.lax.cond` + **`jax.lax.fori_loop` bucketed decode (`_JAX_GEN_SCAN_CACHE`)** + sıkı `inner_cap` (recompile=0) |
 
 ---
 
@@ -201,13 +201,15 @@ Triton'da birleşik `triton_causal_ema_scan` (adjoint backward ile), JAX'ta $O(\
 
 | Ölçüm (Varsayılan `5.69M` / Infer `5.22M` v2) | Sonuç |
 | :--- | :--- |
-| **Pretrain Hızı & VRAM (`B=4, L=4096`, CUDA Graph)** | **`163.4k B/s`** (`819 MB` Peak VRAM) |
+| **Pretrain Hızı & VRAM (`B=4, L=4096`, CUDA Graph)** | **`171.1k B/s`** (`95.75 ms/step`, **`803.1 MB`** Peak VRAM; öncesi `104.25 ms / 157.2k B/s / 818.6 MB`) |
+| **Ölçekli 2-Stage GQA `8:2` CG (`B=2, L=4096`)** | `ck=F`: **`48.2k B/s`** (`169.95 ms/step`, **`905.2 MB`**; öncesi `189.07 ms / 43.3k / 1,172.5 MB`) \| `ck=T`: **`42.4k B/s`** (`192.99 ms/step`, **`509.2 MB`**; öncesi `224.11 ms / 36.6k`) |
 | **Bağlam Ölçekleme Tavanı (4 GB VRAM)** | `B=4, L=8192`: **`1,329 MB`** \| `B=4, L=16384`: **`2,575 MB`** |
 | **Model Boyutu Ölçekleme Tavanı (Checkpointing YOK)** | `19.1M (4×4K)`: `1,248 MB` (`76.4k B/s`) \| `101.5M (2×4K, GA=8)`: `1,525 MB` (`38.8k B/s`) \| Max sığan: **`254.4M`** (`3,335 MB`, OOM: `~275M`) |
 | **10K Adım Eğitim (`B=4, L=8192`, `328M B` = `%8.5` TinyStories, `35 dk`)** | **`ValLoss = 0.4765` (`BPB 0.69`, `PPL 1.61`)**, `155.1k B/s`, `1,357 MB` VRAM, MoE yükleri `[12.1 .. 13.3%]`, `LoopDiff = 0.422` |
 | **FP4 QAD (`250` adım, `4096B` / `8192B`)** | `4096B`: **`33.2s`**, `908 MB` VRAM \| `8192B`: **`65.4s`**, `1,470 MB` VRAM (`~2.49 MB` 4-bit, `+0.0106 BPB` held-out fark) |
-| **GPU 3-Aşamalı CUDA Graph Streaming (`2048B + 512B`)** | **BF16: `1,457.7 B/s`** (`16.4×` vs recompute) \| **FP4-Baked: `1,475.0 B/s`** (`62.8×` vs live fakequant, `64/64` greedy birebir parite) |
-| **GPU 2-Stage N-Stage CUDA Graph Streaming (`512B + 512B`, GQA `8:2`, `2×Core/4×Glob`)** | **BF16: `838.3 B/s`** (`4.52×` vs Eager `185.6 B/s`, `16.4×` vs Recompute `51.0 B/s`) \| **FP4-CG: `942.1 B/s`** (`64/64` greedy birebir parite) \| **GQA KV Cache: `4.00×` küçük (`104.0 KB` vs `416.0 KB`)** |
+| **GPU 3-Aşamalı CUDA Graph Streaming (`2048B + 512B`)** | **BF16: `2,667.3 B/s`** (`28.9×` vs recompute `92.3 B/s`; `37B+512B`: `1,877.1 B/s`) \| **FP4-Baked: `2,893.7 B/s`** (`64/64` greedy parite; öncesi `1,427.1 / 1,420.0 B/s`) |
+| **GPU 2-Stage N-Stage CUDA Graph Streaming (`512B + 512B`, GQA `8:2`, `2×Core/4×Glob`)** | **BF16: `1,326.4 B/s`** (`6.22×` vs Eager `213.4 B/s`, `26.5×` vs Recompute `50.0 B/s`; öncesi `838.3 B/s`) \| **FP4-CG: `1,353.5 B/s`** *(öncesi `942.1 B/s`)* \| **GQA KV Cache: `4.00×` küçük (`104.0 KB` vs `416.0 KB`)** |
+| **JAX CPU XLA `generate_jax` (FP32 `fori_loop`)** | `48B`: **`408.5 B/s`** (`362.1×` vs Recompute `1.1 B/s`) \| `64B (2B warmup)`: 1-Stage **`444.1 B/s`** (warm **`713.3 B/s`**, öncesi `76.9 B/s`), 2-Stage GQA **`340.0 B/s`** (warm **`344.8 B/s`**, öncesi `43.3 B/s`) |
 | **`--grad-checkpoint` Peak VRAM Azalması (BF16 Fwd+Bwd)** | `5.69M (B=4, L=8192)`: **`1,201.2 → 376.8 MB` (`-68.6%`)** \| `5.69M (B=4, L=16384)`: **`2,371.8 → 727.1 MB` (`-69.3%`)** \| `Deep GQA 2xCore/4xGlob (B=2, L=8192)`: **`2,939.3 → 860.4 MB` (`-70.7%`)** |
 
 ---

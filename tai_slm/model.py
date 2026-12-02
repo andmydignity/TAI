@@ -8,6 +8,10 @@ from .kernels import (
     triton_gated_shortconv,
     triton_fp4_fakequant,
     triton_plain_2l_ffn,
+    triton_qkv_qk_norm_rope,
+    triton_head_gate_transpose,
+    triton_shortconv_step_inplace,
+    triton_moe_step_single,
 )
 
 
@@ -252,14 +256,21 @@ class HeadWiseGatedAttention(nn.Module):
             k = self.k_norm(k)
         return q, k, v
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        B, S, D = x.shape
-        q, k, v = self._project_qkv(x)
+    def _get_rope_raw(self, length: int, device):
+        if length <= self.rope_cos.size(2):
+            return self.rope_cos, self.rope_sin
+        c_all, s_all = build_rope_cache(length, self.head_dim, base=self.rope_theta, device=device)
+        return c_all.to(dtype=self.rope_cos.dtype), s_all.to(dtype=self.rope_sin.dtype)
 
-        cos = self.rope_cos[:, :, :S, :].to(dtype=x.dtype)
-        sin = self.rope_sin[:, :, :S, :].to(dtype=x.dtype)
-        q = apply_rotary_emb(q, cos, sin, partial_ratio=self.partial_ratio)
-        k = apply_rotary_emb(k, cos, sin, partial_ratio=self.partial_ratio)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, S, _ = x.shape
+        q_w = self.q_norm.weight if self.q_norm is not None else None
+        k_w = self.k_norm.weight if self.k_norm is not None else None
+        cos, sin = self._get_rope_raw(S, x.device)
+        q, k, v = triton_qkv_qk_norm_rope(
+            self.qkv(x), q_w, k_w, cos, sin,
+            self.n_heads, self.n_kv_heads, partial_ratio=self.partial_ratio, eps=1e-6,
+        )
 
         if self.swa_mask is not None:
             if S <= self.window_size:
@@ -273,9 +284,7 @@ class HeadWiseGatedAttention(nn.Module):
         else:
             out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=self.use_gqa)
 
-        # Head-wise sigmoid gating: (B, S, H) -> (B, H, S, 1)
-        gate = torch.sigmoid(self.head_gate(x).float()).to(x.dtype).transpose(1, 2).unsqueeze(-1)
-        out = (out * gate).transpose(1, 2).contiguous().view(B, S, D)
+        out = triton_head_gate_transpose(out, self.head_gate(x))
         return self.proj(out)
 
     def _get_rope(self, start: int, length: int, device, dtype):
@@ -290,22 +299,25 @@ class HeadWiseGatedAttention(nn.Module):
         return cos.to(device=device, dtype=dtype), sin.to(device=device, dtype=dtype)
 
     @torch.no_grad()
-    def prefill_with_cache(self, x: torch.Tensor, max_cache_len: int = None):
-        B, S, D = x.shape
-        q, k, v = self._project_qkv(x)
-
-        cos, sin = self._get_rope(0, S, x.device, x.dtype)
-        q = apply_rotary_emb(q, cos, sin, partial_ratio=self.partial_ratio)
-        k = apply_rotary_emb(k, cos, sin, partial_ratio=self.partial_ratio)
-
+    def prefill_with_cache(self, x: torch.Tensor, max_cache_len: int = None, shared_rope: tuple = None):
+        B, S, _ = x.shape
         cap_rope = max(S + 16, max_cache_len or self.rope_cos.size(2))
-        if cap_rope <= self.rope_cos.size(2):
-            r_cos = self.rope_cos[:, :, :cap_rope, :].to(device=x.device, dtype=x.dtype)
-            r_sin = self.rope_sin[:, :, :cap_rope, :].to(device=x.device, dtype=x.dtype)
+        if shared_rope is not None and shared_rope[0].size(2) >= cap_rope:
+            r_cos, r_sin = shared_rope
+        elif cap_rope <= self.rope_cos.size(2):
+            r_cos = self.rope_cos[:, :, :cap_rope, :]
+            r_sin = self.rope_sin[:, :, :cap_rope, :]
         else:
             c_all, s_all = build_rope_cache(cap_rope, self.head_dim, base=self.rope_theta, device=x.device)
-            r_cos = c_all.to(device=x.device, dtype=x.dtype)
-            r_sin = s_all.to(device=x.device, dtype=x.dtype)
+            r_cos = c_all.to(dtype=self.rope_cos.dtype)
+            r_sin = s_all.to(dtype=self.rope_sin.dtype)
+
+        q_w = self.q_norm.weight if self.q_norm is not None else None
+        k_w = self.k_norm.weight if self.k_norm is not None else None
+        q, k, v = triton_qkv_qk_norm_rope(
+            self.qkv(x), q_w, k_w, r_cos, r_sin,
+            self.n_heads, self.n_kv_heads, partial_ratio=self.partial_ratio, eps=1e-6,
+        )
 
         if self.window_size is not None:
             W = self.window_size
@@ -352,19 +364,26 @@ class HeadWiseGatedAttention(nn.Module):
                 "rope_sin": r_sin,
             }
 
-        gate = torch.sigmoid(self.head_gate(x).float()).to(x.dtype).transpose(1, 2).unsqueeze(-1)
-        out = (out * gate).transpose(1, 2).contiguous().view(B, S, D)
+        out = triton_head_gate_transpose(out, self.head_gate(x))
         return self.proj(out), cache
 
     @torch.no_grad()
     def step_with_cache(self, x: torch.Tensor, cache: dict) -> torch.Tensor:
-        B, S, D = x.shape
+        B, S, _ = x.shape
         pos = cache["pos"]
-        q, k, v = self._project_qkv(x)
-
-        cos, sin = self._get_rope(pos, S, x.device, x.dtype)
-        q = apply_rotary_emb(q, cos, sin, partial_ratio=self.partial_ratio)
-        k = apply_rotary_emb(k, cos, sin, partial_ratio=self.partial_ratio)
+        q_w = self.q_norm.weight if self.q_norm is not None else None
+        k_w = self.k_norm.weight if self.k_norm is not None else None
+        if pos + S <= cache["rope_cos"].size(2):
+            cos = cache["rope_cos"][:, :, pos : pos + S, :]
+            sin = cache["rope_sin"][:, :, pos : pos + S, :]
+        else:
+            cos_all, sin_all = build_rope_cache(pos + S, self.head_dim, base=self.rope_theta, device=x.device)
+            cos = cos_all[:, :, pos : pos + S, :].to(dtype=self.rope_cos.dtype)
+            sin = sin_all[:, :, pos : pos + S, :].to(dtype=self.rope_sin.dtype)
+        q, k, v = triton_qkv_qk_norm_rope(
+            self.qkv(x), q_w, k_w, cos, sin,
+            self.n_heads, self.n_kv_heads, partial_ratio=self.partial_ratio, eps=1e-6,
+        )
 
         if cache["type"] == "swa":
             W = cache["W"]
@@ -396,22 +415,20 @@ class HeadWiseGatedAttention(nn.Module):
                 is_causal=False, enable_gqa=self.use_gqa,
             )
 
-        gate = torch.sigmoid(self.head_gate(x).float()).to(x.dtype).transpose(1, 2).unsqueeze(-1)
-        out = (out * gate).transpose(1, 2).contiguous().view(B, S, D)
+        out = triton_head_gate_transpose(out, self.head_gate(x))
         return self.proj(out)
 
     @torch.no_grad()
     def step_with_cache_static(self, x: torch.Tensor, cache: dict) -> torch.Tensor:
         """CUDA Graph uyumlu sıfır host-sync sabit-şekilli tek adım attention."""
-        B, S, D = x.shape
         pos_t = cache["pos_t"]
-        q, k, v = self._project_qkv(x)
-
-        r_idx = pos_t.clamp(max=cache["rope_cos"].size(2) - 1)
-        cos = cache["rope_cos"].index_select(2, r_idx)
-        sin = cache["rope_sin"].index_select(2, r_idx)
-        q = apply_rotary_emb(q, cos, sin, partial_ratio=self.partial_ratio)
-        k = apply_rotary_emb(k, cos, sin, partial_ratio=self.partial_ratio)
+        q_w = self.q_norm.weight if self.q_norm is not None else None
+        k_w = self.k_norm.weight if self.k_norm is not None else None
+        q, k, v = triton_qkv_qk_norm_rope(
+            self.qkv(x), q_w, k_w, cache["rope_cos"], cache["rope_sin"],
+            self.n_heads, self.n_kv_heads, partial_ratio=self.partial_ratio, eps=1e-6,
+            pos_offset=pos_t,
+        )
 
         if cache["type"] == "swa":
             W = cache["W"]
@@ -429,8 +446,7 @@ class HeadWiseGatedAttention(nn.Module):
             out = F.scaled_dot_product_attention(q, cache["k"], cache["v"], attn_mask=mask, enable_gqa=self.use_gqa)
 
         pos_t.add_(1)
-        gate = torch.sigmoid(self.head_gate(x).float()).to(x.dtype).transpose(1, 2).unsqueeze(-1)
-        out = (out * gate).transpose(1, 2).contiguous().view(B, S, D)
+        out = triton_head_gate_transpose(out, self.head_gate(x))
         return self.proj(out)
 
 
@@ -495,16 +511,8 @@ class GatedShortConvLayer(nn.Module):
 
     @torch.no_grad()
     def step_with_state_inplace(self, x: torch.Tensor, hist: torch.Tensor):
-        """CUDA Graph uyumlu yerinde ShortConv state güncellemesi (sıfır bellek aliasing)."""
-        v, gate = self.in_proj(x).chunk(2, dim=-1)
-        if hist.size(1) > 0:
-            window = torch.cat([hist, v], dim=1)
-            hist.copy_(window[:, 1:, :])
-        else:
-            window = v
-        w_rev = self._get_conv_w_rev(x.device)
-        acc = (window.float() * w_rev).sum(dim=1, keepdim=True)
-        y = (acc * F.silu(gate.float())).to(x.dtype)
+        """CUDA Graph uyumlu yerinde ShortConv state güncellemesi (Triton tek-çekirdek)."""
+        y = triton_shortconv_step_inplace(self.in_proj(x), hist, self.conv_w)
         return self.out_proj(y)
 
 
@@ -713,19 +721,14 @@ class HierarchicalLoopedMoE(nn.Module):
 
     @torch.no_grad()
     def step_single(self, x: torch.Tensor, step_emb: torch.Tensor, prev_probs: torch.Tensor = None):
-        """B=1, S=1 streaming adımı: yalnızca seçilen Top-2 uzmanı bellekten okur ve çalıştırır."""
+        """B=1, S=1 streaming adımı: W1/W2 kopyalamadan doğrudan Triton MoE GEMV uygular."""
         assert x.size(0) == 1 and x.size(1) == 1
         shared_out = self.shared_manager(x)
         topk_ids, topk_w, cur_probs = self._compute_routing(x, step_emb, prev_probs)
         ids = topk_ids[0, 0]
         tw = topk_w[0, 0]
         W1, W2 = self._get_expert_weights()
-        W1_sel = W1[ids]
-        W2_sel = W2[ids]
-        x_exp = x[0].unsqueeze(0).expand(self.top_k, 1, self.d_model)
-        h_exp = F.silu(torch.bmm(x_exp, W1_sel))
-        y_exp = torch.bmm(h_exp, W2_sel).squeeze(1)
-        routed_out = (y_exp * tw.unsqueeze(-1)).sum(dim=0).view(1, 1, self.d_model)
+        routed_out = triton_moe_step_single(x, W1, W2, ids, tw)
         return shared_out + self.expert_gate * routed_out, cur_probs
 
 
@@ -754,8 +757,10 @@ class GlobalSandwichBlock(nn.Module):
         return x
 
     @torch.no_grad()
-    def prefill_with_cache(self, x: torch.Tensor, max_cache_len: int = None):
-        attn_out, kv = self.attn.prefill_with_cache(self.pre_norm1(x), max_cache_len=max_cache_len)
+    def prefill_with_cache(self, x: torch.Tensor, max_cache_len: int = None, shared_rope: tuple = None):
+        attn_out, kv = self.attn.prefill_with_cache(
+            self.pre_norm1(x), max_cache_len=max_cache_len, shared_rope=shared_rope
+        )
         x = x + self.post_norm1(attn_out)
         x = x + self.post_norm2(self.ffn(self.pre_norm2(x)))
         return x, kv
@@ -840,7 +845,8 @@ class LoopedCoreBlock(nn.Module):
 
     @torch.no_grad()
     def prefill_with_cache(self, x: torch.Tensor, step_emb: torch.Tensor,
-                           prev_state: torch.Tensor = None, prev_probs: torch.Tensor = None):
+                           prev_state: torch.Tensor = None, prev_probs: torch.Tensor = None,
+                           shared_rope: tuple = None):
         if prev_state is not None and self.cross_pass_gate is not None:
             g_msg = torch.sigmoid(self.cross_pass_gate(torch.cat([x, prev_state], dim=-1)).float()).to(x.dtype)
             x = x + 0.25 * g_msg * prev_state
@@ -852,7 +858,7 @@ class LoopedCoreBlock(nn.Module):
             c2, h2 = self.conv2.prefill_with_state(self.n_c2_in(x))
             x = x + self.n_c2_out(c2)
             loop_cache["conv2"] = h2
-        sa, swa_kv = self.swa.prefill_with_cache(self.n_swa_in(x))
+        sa, swa_kv = self.swa.prefill_with_cache(self.n_swa_in(x), shared_rope=shared_rope)
         x = x + self.n_swa_out(sa)
         loop_cache["swa"] = swa_kv
 

@@ -387,6 +387,23 @@ def test_2stage_cuda_graph_parity_and_bench():
         f"EagerStream={gen_len/dt_eag:6.1f} B/s | CUDAGraph={gen_len/dt_cg:6.1f} B/s ({dt_eag/dt_cg:.2f}x CG/Eager, "
         f"{dt_nc/dt_cg:.1f}x Recompute) | FP4-CG={gen_len/dt_f4:6.1f} B/s | stage_bnds={st_cg['stage_decode_boundaries']}"
     )
+
+    # Ardışık Çoklu Çağrıda Kalıcı CUDA Graph Önbellek Yeniden Kullanımı & Sızıntısızlık Testi
+    p_a = torch.tensor([_make_sample_bytes(256)], dtype=torch.long, device=gpu)
+    p_b = torch.tensor([[((b * 13 + 7) % 256) for b in range(384)]], dtype=torch.long, device=gpu)
+    out_a_e = m2.generate_stream(p_a, max_new_bytes=64, temperature=1e-4, top_k=1, cuda_graph=False)
+    out_a_g1 = m2.generate_stream(p_a, max_new_bytes=64, temperature=0.7, top_k=1, cuda_graph=True)
+    out_b_g1 = m2.generate_stream(p_b, max_new_bytes=64, temperature=0.9, top_k=1, cuda_graph=True)
+    m2._clear_stream_cg_cache()
+    out_a_fresh = m2.generate_stream(p_a, max_new_bytes=64, temperature=0.7, top_k=1, cuda_graph=True)
+    m2._clear_stream_cg_cache()
+    out_b_fresh = m2.generate_stream(p_b, max_new_bytes=64, temperature=0.9, top_k=1, cuda_graph=True)
+    assert torch.equal(out_a_e, out_a_g1), "Eager vs cached CG paritesi bozuldu!"
+    assert torch.equal(out_a_g1, out_a_fresh) and torch.equal(out_b_g1, out_b_fresh), "Kalıcı CG cache hit vs fresh capture paritesi bozuldu!"
+    out_stoch = m2.generate_stream(p_a, max_new_bytes=48, temperature=0.8, top_k=25, cuda_graph=True)
+    assert len(set(out_stoch[0, -48:].tolist())) > 3, "In-graph multinomial RNG dondu!"
+    assert len(m2._stream_cg_cache) <= 2
+    print(f"  Kalıcı CG Önbellek Çoklu Çağrı Paritesi & In-Graph RNG: OK! (cache_entries={len(m2._stream_cg_cache)})")
     print("\nTÜM V2 STREAMING CACHE DOĞRULAMA VE HIZ TESTLERİ BAŞARIYLA GEÇTİ!")
 
 

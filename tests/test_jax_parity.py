@@ -678,6 +678,33 @@ def test_jax_fp8_rowwise_training():
     assert detect_jax_fp8_mode("on") == "rowwise"
     assert detect_jax_fp8_mode("emulate") == "rowwise"
 
+    # 7.0) Donanım algılama (TPU v5e -> BF16 'off', TPU v6e/Trillium -> 'rowwise', H100 -> 'rowwise', RTX 3050 -> 'off')
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    for plat, kind, exp_auto in [
+        ("tpu", "TPU v5 lite", "off"),
+        ("tpu", "TPU v5", "off"),
+        ("tpu", "TPU v6 lite", "rowwise"),
+        ("tpu", "TPU Trillium", "rowwise"),
+        ("tpu", "TPU v7", "rowwise"),
+        ("tpu", "TPU Ironwood", "rowwise"),
+        ("gpu", "NVIDIA H100 80GB HBM3", "rowwise"),
+        ("gpu", "NVIDIA GeForce RTX 3050 Laptop GPU", "off"),
+    ]:
+        with patch.object(jax, "devices", return_value=[SimpleNamespace(platform=plat, device_kind=kind)]):
+            assert detect_jax_fp8_mode("auto") == exp_auto, f"{kind} beklenen {exp_auto}"
+            assert detect_jax_fp8_mode("on") == "rowwise"
+
+    # donate_argnums=(0,1,2) için parametre ağaçlarında paylaşılan (aliased) buffer olmamalı
+    for arch_chk, kw_chk in [
+        ("v1", dict(vocab_size=256, seq_len=64, patch_size=16, d_local=64, d_global=64, n_heads=4, d_expert=128)),
+        ("v2", dict(vocab_size=256, seq_len=64, target_ratios=(4.0,), d_local=64, d_global=64, n_heads=4, d_expert=128)),
+    ]:
+        (p_chk, _), _ = init_jax_model(arch_chk, kw_chk, jax.random.PRNGKey(0), dtype=jnp.bfloat16)
+        ptrs = [leaf.unsafe_buffer_pointer() for leaf in jax.tree_util.tree_leaves(p_chk)]
+        assert len(ptrs) == len(set(ptrs)), f"{arch_chk} param ağacında aliased buffer bulundu!"
+
     # 7a) Tensör düzeyinde Fwd (E4M3xE4M3) + Bwd (E5M2xE4M3) birebir parite
     rng = np.random.default_rng(707)
     x_np = rng.normal(0.0, 0.7, size=(2, 16, 64)).astype(np.float32)

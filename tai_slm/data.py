@@ -406,7 +406,7 @@ class TorchBatchFeeder:
 
 class JaxBatchFeeder:
     """
-    Herhangi bir `ByteSource`'tan arka plan thread + `jax.device_put` ile
+    Herhangi bir `ByteSource`'tan arka plan thread + `jax.device_put` (opsiyonel sharding) ile
     `(xb, yb)` (`grad_accum=1` -> `(B, L)`, `grad_accum>1` -> `(GA, B, L)`) besler.
     """
 
@@ -417,6 +417,7 @@ class JaxBatchFeeder:
         seq_len: int,
         grad_accum: int = 1,
         prefetch_count: int = 3,
+        sharding=None,
     ):
         import jax
 
@@ -425,6 +426,7 @@ class JaxBatchFeeder:
         self.batch_size = batch_size
         self.seq_len = seq_len
         self.grad_accum = max(1, int(grad_accum))
+        self.sharding = sharding
         self.q: queue.Queue = queue.Queue(maxsize=max(1, prefetch_count))
         self._stop = False
         self._error: Optional[BaseException] = None
@@ -443,7 +445,10 @@ class JaxBatchFeeder:
             if self.grad_accum > 1:
                 x_np = x_np.reshape(self.grad_accum, self.batch_size, self.seq_len)
                 y_np = y_np.reshape(self.grad_accum, self.batch_size, self.seq_len)
-            item = (self._jax.device_put(x_np), self._jax.device_put(y_np))
+            if self.sharding is not None:
+                item = (self._jax.device_put(x_np, self.sharding), self._jax.device_put(y_np, self.sharding))
+            else:
+                item = (self._jax.device_put(x_np), self._jax.device_put(y_np))
             while not self._stop:
                 try:
                     self.q.put(item, timeout=0.05)
@@ -479,12 +484,16 @@ def sample_torch_batch(source: ByteSource, batch_size: int, seq_len: int, device
     return t[:, :-1], t[:, 1:]
 
 
-def sample_jax_batch(source: ByteSource, batch_size: int, seq_len: int):
-    """Tek seferlik değerlendirme/test batch'i (JAX)."""
+def sample_jax_batch(source: ByteSource, batch_size: int, seq_len: int, sharding=None):
+    """Tek seferlik değerlendirme/test batch'i (JAX; opsiyonel sharding destekli)."""
+    import jax
     import jax.numpy as jnp
 
     raw = source.next_batch(batch_size, seq_len).astype(np.int32)
-    return jnp.asarray(raw[:, :-1]), jnp.asarray(raw[:, 1:])
+    x_np, y_np = raw[:, :-1], raw[:, 1:]
+    if sharding is not None:
+        return jax.device_put(x_np, sharding), jax.device_put(y_np, sharding)
+    return jnp.asarray(x_np), jnp.asarray(y_np)
 
 
 # =========================================================

@@ -74,7 +74,9 @@ def parse_args():
     p.add_argument("--moe-bias-cooldown", type=float, default=0.10)
     p.add_argument("--grad-checkpoint", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--fp8", choices=["auto", "on", "off", "emulate"], default="auto",
-                   help="Donanım-algılamalı Rowwise FP8 eğitim (auto: SM>=8.9 & TPU v5e+/v6e'de aktif, RTX 3050'de BF16)")
+                   help="Donanım-algılamalı Rowwise FP8 eğitim (auto: SM>=8.9 & TPU v6e+'da aktif; TPU v5e ve RTX 3050'de BF16)")
+    p.add_argument("--jax-devices", type=int, default=0,
+                   help="JAX çoklu-cihaz Data Parallel (shard_map) cihaz sayısı (0=otomatik uyumlu cihazlar, 1=tek cihaz)")
     # Colab / Drive Checkpoint & Loglama
     p.add_argument("--save-dir", type=str, default=None, help="Ara/son checkpoint ve metrics.jsonl klasörü (ör. Google Drive yolu)")
     p.add_argument("--save-every", type=int, default=0, help="Her N adımda optimizer+momentum dahil tam checkpoint al (0=kapalı)")
@@ -122,6 +124,7 @@ def parse_args():
         moe_bias_cooldown_frac=a.moe_bias_cooldown,
         grad_checkpoint=a.grad_checkpoint,
         fp8=a.fp8,
+        jax_devices=a.jax_devices,
         save_dir=a.save_dir,
         save_every=a.save_every,
         keep_last=a.keep_last,

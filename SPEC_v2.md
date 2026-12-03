@@ -36,7 +36,7 @@ Bu tablo **şu an varsayılan olarak açık** olan mimariyi ve A/B testleriyle k
 | `num_core_layers` / `num_global_layers` | `1` / `2` | **Opsiyonel** | `GlobalBackbone` derinlik ölçekleme (`Prelude` + `extra_preludes` + `Core` + `extra_cores` + `extra_postludes` + `Postlude`). |
 | `moe_bias_lr` / `moe_bias_cooldown_frac` | `5e-3` / `0.10` | **Aktif** | Eğitimin son `%10`'unda MoE `bias_lr`'yi lineer `0.0`'a düşürür (`CUDA Graph` güvenli `bias_lr_t` tamponu). |
 | `grad_checkpoint` (`--grad-checkpoint`) | `False` | **Opsiyonel** | Blok-seviyesi aktivasyon kontrol noktası (`LocalConvBlock`, `LoopedCoreBlock`, `GlobalSandwichBlock` — `use_reentrant=False` & `jax.checkpoint`). |
-| `fp8` (`--fp8`) | `"auto"` | **Donanım-Algılamalı** | Rowwise FP8 eğitim (`E4M3` Fwd + `E5M2` Bwd): NVIDIA `SM >= 8.9` (`torch._scaled_mm`) ve TPU `v5e+/v6e` (`jax.lax.dot_general`) üzerinde otomatik aktif; RTX 3050 (`SM 8.6`) ve CPU'da sıfır yükle `BF16` (`"off"`). `"emulate"` ile doğrulama yapılabilir. Hassas katmanlar (`byte_emb`, `lm_head`, `chunk_router`, `head_gate`, `moe.router`, `chunk_mtp_*`, `conv_w`, `RMSNorm`, `CausalEMA`, SDPA) BF16/FP32 kilitli kalır. |
+| `fp8` (`--fp8`) | `"auto"` | **Donanım-Algılamalı** | Rowwise FP8 eğitim (`E4M3` Fwd + `E5M2` Bwd): NVIDIA `SM >= 8.9` (`torch._scaled_mm`) ve TPU `v6e+` (`jax.lax.dot_general`) üzerinde otomatik aktif; TPU `v5e`, RTX 3050 (`SM 8.6`) ve CPU'da sıfır yükle `BF16` (`"off"`). `"emulate"` ile doğrulama yapılabilir. Hassas katmanlar (`byte_emb`, `lm_head`, `chunk_router`, `head_gate`, `moe.router`, `chunk_mtp_*`, `conv_w`, `RMSNorm`, `CausalEMA`, SDPA) BF16/FP32 kilitli kalır. |
 
 ---
 
@@ -175,9 +175,9 @@ Triton'da birleşik `triton_causal_ema_scan` (adjoint backward ile), JAX'ta $O(\
 | **MoE Router** | Zero-Cat `[W_x, W_s]` ayrımı (`2*D` kopya yok) | Zero-Cat `[W_x, W_s]` ayrımı (`jax_hierarchical_moe` & `_moe_step_single_jax`) |
 | **CE & MTP Kayıpları** | `chunked_linear_cross_entropy` (`return_logits=False`, tam `(B,L,256)` yok) | `chunked_linear_ce_jax` & `chunked_kl_ce_loss_jax` (`jax.lax.scan` + `jax.checkpoint`) |
 | **4-Bit NVFP4 E2M1 QAD** | `triton_fp4_fakequant` (`Block=16`, STE) + eval weight baking (`QADLinear`/`MoE`) | **`jax_fp4_e2m1_fakequant`** (`Block=16`, `custom_vjp` STE) + **`bake_fp4_params_jax`** + **`fp4_qad_train_step_jax`** (`AdamW+SR`) |
-| **Rowwise FP8 Eğitim (`--fp8`)** | `detect_torch_fp8_mode` + `fp8_rowwise_linear` (`torch._scaled_mm`, `E4M3×E4M3` Fwd / `E5M2×E4M3` Bwd, Hopper/Blackwell rowwise, Ada tensorwise fallback, `SM < 8.9` otomatik `off`, CUDA Graph uyumlu) | `detect_jax_fp8_mode` + `fp8_rowwise_linear_jax` (`custom_vjp` + `jax.lax.dot_general` FP32 akümülatör, TPU `v5e+/v6e` & `SM >= 8.9` otomatik aktif, `grad_checkpoint` uyumlu) |
+| **Rowwise FP8 Eğitim (`--fp8`)** | `detect_torch_fp8_mode` + `fp8_rowwise_linear` (`torch._scaled_mm`, `E4M3×E4M3` Fwd / `E5M2×E4M3` Bwd, Hopper/Blackwell rowwise, Ada tensorwise fallback, `SM < 8.9` otomatik `off`, CUDA Graph uyumlu) | `detect_jax_fp8_mode` + `fp8_rowwise_linear_jax` (`custom_vjp` + `jax.lax.dot_general` FP32 akümülatör, TPU `v6e+` & `SM >= 8.9` otomatik aktif; TPU `v5e` saf BF16, `grad_checkpoint` uyumlu) |
 | **Optimizer** | Multi-tensor pointer-array `BF16SRAdamW` + şekil-gruplu batched `BF16SRMuonHybrid` | Şekil-gruplu toplu `zeropower_via_newtonschulz5_jax` + `adamw_sr_step_jax` + bit-seviyesi SR |
-| **Eğitim Döngüsü** | Tek/Çift CUDA Graph (`--grad-accum` destekli `graph_micro` + `graph_opt`, `bias_lr_t` cooldown) | Tek `@jax.jit` (`--grad-accum` için `jax.lax.scan`, çok-çekirdekli `all_expert_loads` + `bias_lr` cooldown) |
+| **Eğitim Döngüsü** | Tek/Çift CUDA Graph (`--grad-accum` destekli `graph_micro` + `graph_opt`, `bias_lr_t` cooldown) | Tek `@jax.jit(donate_argnums=(0,1,2))` + çoklu-çip **`jax.shard_map` Data Parallel** (`--jax-devices`, TPU v5e-8 `8×` ICI `pmean`, `--grad-accum` `scan` + çok-çekirdekli `all_expert_loads` + `bias_lr` cooldown) |
 | **Activation Checkpointing** | Blok-seviyesi doğrudan `torch_ckpt(blk, ...)` (`use_reentrant=False`, lambda closure yok) | Modül-düzeyi `_jax_local_conv_block_ckpt` + `jax.checkpoint` (çift-remat yok) |
 | **GQA, QK-Norm & Attention** | **`triton_qkv_qk_norm_rope`** (BSHD Fwd+Bwd, `pos_offset` CG, `BLOCK_S=64`) + **`triton_head_gate_transpose`** + `SDPA`/`flex_attention(..., enable_gqa=True)` (`Attn 1.28–1.32×`, `SWA 1.72×`) | `jax.nn.dot_product_attention` sıfır-kopya BSHD GQA + Q/K `RMSNorm` + ortak `rope_cos/sin` |
 | **Streaming Inference** | **Kalıcı Sınırlı N-Aşamalı CUDA Graph (`_stream_cg_cache`, max 2)** + **Graf-İçi Örnekleme (in-graph sampling + Gumbel RNG)** + **sıfır-kopya decode** + Eval Weight Baking | **Sıfır-Sync `@jax.jit` `prefill_v2_jax` (`_JAX_PREFILL_CACHE`)** + **`jax.lax.cond`** + **`jax.lax.fori_loop` bucketed decode (`_JAX_GEN_SCAN_CACHE`)** + `fp4_qad=True` weight baking |
@@ -190,9 +190,10 @@ Triton'da birleşik `triton_causal_ema_scan` (adjoint backward ile), JAX'ta $O(\
 
 * **Veri Kaynağı & Besleyici Ayrımı ([tai_slm/data.py](tai_slm/data.py)):**
   - **Kaynaklar (`ByteSource` — saf Python/NumPy):** `MemmapByteSource`, `StreamByteSource` (çok-byte'lı `eos_bytes` damgalama), `TextFileByteSource` (dosya-sınırı EOS), `HuggingFaceByteSource` (lazy `datasets` streaming + epoch shuffle + EOS damgalama).
-  - **Besleyiciler (`BatchFeeder`):** `TorchBatchFeeder` (pinned `uint8` halka tamponu + CUDA Event) ve `JaxBatchFeeder` (`jax.device_put` + `grad_accum`).
+  - **Besleyiciler (`BatchFeeder`):** `TorchBatchFeeder` (pinned `uint8` halka tamponu + CUDA Event) ve `JaxBatchFeeder` (`jax.device_put` + opsiyonel `NamedSharding` DP dağıtımı + `grad_accum`).
 * **Birleşik Eğitim Motoru ([tai_slm/trainer.py](tai_slm/trainer.py) & [scripts/train_pretrain.py](scripts/train_pretrain.py)):**
-  - Tek API (`TrainConfig` + `train(cfg, train_source=..., val_source=...)`) ve tek CLI (`--backend auto|torch|jax --model v1|v2 --grad-accum N`, opsiyonel `--hf-dataset` & `--eos-bytes`).
+  - Tek API (`TrainConfig` + `train(cfg, train_source=..., val_source=...)`) ve tek CLI (`--backend auto|torch|jax --model v1|v2 --grad-accum N --jax-devices N`, opsiyonel `--hf-dataset` & `--eos-bytes`).
+  - **Çoklu-Çip JAX/TPU `shard_map` Data Parallel:** `jax.devices() > 1` olduğunda (ör. Kaggle **TPU v5e-8** üzerinde `8` çekirdek, `Mesh(..., ('dp',))`) batch'ler otomatik olarak cihazlara paylaştırılır, `H-Net` + `ragged_dot` yerel hesaplanıp tek `jax.lax.pmean` ile gradyanlar/metrikler toplanır ve `donate_argnums=(0,1,2)` ile HBM yerinde güncellenir.
   - **Colab / Drive Güvenli Tam Durum Checkpointing & Canlı MoE Loglama (`--save-dir`, `--save-every`, `--keep-last`, `--resume auto|<yol>`, `--log-every`):** Model ağırlıklarıyla birlikte Muon `buf` + AdamW `m`/`v` (FP32 korumalı) durumlarını, adım sayacını, katlama durumunu (`folded`), MoE `expert_bias`/`last_expert_load`, RNG durumlarını ve veri imlecini (`Memmap`/`Stream`/`HuggingFace` `skip`) atomik (`.tmp` + `fsync` + `os.replace`) yazar ve rotasyonla saklar; her log adımında çekirdek bazlı uzman yük yüzdeleri, dengesizlik oranı (`max/ideal`), Shannon entropisi (`H`), ölü uzman sayısı ve bias aralığı yazdırılır + `<save-dir>/metrics.jsonl` dosyasına eklenir.
 * **Çift Yönlü Checkpoint Çevirici ([tai_slm/ckpt_convert.py](tai_slm/ckpt_convert.py)):**
   - JAX `.npz` (`uint16` ham BF16 bitleri + `fp4_qad` meta) ↔ PyTorch `.pt` (`strict=True`, `w_diff = 0.0`).
@@ -230,8 +231,10 @@ Triton'da birleşik `triton_causal_ema_scan` (adjoint backward ile), JAX'ta $O(\
   - **Konfigüre Edilebilir `swa_window` (`--swa-window`) & `GlobalBackbone` Derinliği (`--num-core-layers`, `--num-global-layers`):** `Prelude`/`Postlude` `2 → 4+` Global Attention ve çoklu `LoopedCoreBlock` desteği (`extra_preludes`/`extra_cores`/`extra_postludes`, varsayılan anahtarlar korunarak).
   - **MoE `bias_lr` Cooldown (`--moe-bias-lr`, `--moe-bias-cooldown`):** Eğitimin son `%10`'unda `bias_lr: 0.005 → 0.0` lineer düşüş (CUDA Graph güvenli `bias_lr_t` tamponu + JAX çok-çekirdekli `all_expert_loads`).
   - **Blok-Seviyesi Activation Checkpointing (`--grad-checkpoint`):** `LocalConvBlock` / `LoopedCoreBlock` / `GlobalSandwichBlock` başına `use_reentrant=False` ve `jax.checkpoint` (RTX 3050'de `0.00` gradyan farkıyla **`-%68.6..-%70.7`** VRAM azalması).
-- [ ] **Çoklu-Cihaz Sharding & YaRN Bağlam Ekstrapolasyonu:**
-  - Çoklu TPU/GPU için JAX `shard_map` / PyTorch FSDP2 ve `256K+` ekstrapolasyon için YaRN frekans ölçekleme.
+- [x] **Çoklu-Çip JAX/TPU Data Parallel (`shard_map`):**
+  - `jax.shard_map` + `NamedSharding` + `donate_argnums=(0, 1, 2)` ile Kaggle TPU v5e-8 (`8×` çip) ve çoklu-cihaz JAX eğitim/değerlendirme desteği (`--jax-devices`).
+- [ ] **PyTorch FSDP2 & YaRN Bağlam Ekstrapolasyonu:**
+  - Çoklu GPU için PyTorch FSDP2 ve `256K+` ekstrapolasyon için YaRN frekans ölçekleme.
 - [ ] **Multimodal Enjeksiyon (`prefix_embeds` → `GlobalBackbone`):**
   - `GlobalBackbone` girişine opsiyonel `prefix_embeds: (B, P_mm, d_global)` desteği eklenerek byte-level `LocalEncoder`'ı hiç yormadan doğrudan semantik chunk düzeyine görsel/ses token'ları enjekte edilecek.
   - Dondurulmuş hazır bir encoder (**Görüntü:** `SigLIP` / `MobileCLIP`; **Ses:** `Whisper-tiny` encoder) + hafif 2-katmanlı MLP projektör (`d_enc → d_global`, `~0.5M` param) ile iki aşamalı hizalama:

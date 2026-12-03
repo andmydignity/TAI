@@ -3,7 +3,7 @@
 Tokenizer'sız (ham UTF-8 byte akışı, `vocab=256`), az parametreyle yüksek veri/bellek verimliliği, olay-güdümlü akışkan çıkarım ve 4-bit (NVFP4 E2M1) dağıtım için tasarlanmış bağımsız proto-library paketi.
 
 - **v1.1 ([SPEC.md](SPEC.md)):** Sabit 16-Byte BLT + 2-Tur Looped Sparse MoE (`8E Top-2`, Aux-Loss-Free Dynamic Bias, Cross-Loop Cooldown) + Eğitim İçi `3→2` Matris Katlama + Byte-MTP.
-- **v2 ([SPEC_v2.md](SPEC_v2.md)):** Rekürsif **H-Net Dynamic Chunking** (`1-Stage` & `2-Stage`) + Autotuned `triton_causal_ema_scan` + **Plain 2L-FFN + Saf Pre-Norm** *(tek-fazlı eğitim, sıfır katlama hatası)* + **Sadeleştirilmiş Global Core (`1×ShortConv + Dar SWA + Tam-dX MoE`)** + **Byte-Grounded Chunk-Level MTP (`CMTP w=0.20`)** + **Kalıcı Sınırlı N-Aşamalı CUDA Graph + Graf-İçi Örnekleme Streaming Cache (`use_cache=True` varsayılan)** + **4 Fused Triton Attention/Decode Çekirdeği (`QKV+QKNorm+RoPE` BSHD, `HeadGateTranspose`, `ShortConvStep`, `MoEStepSingle`)** + **Opsiyonel Ölçekleme (`GQA`, `QK-Norm`, `rope_theta`, `swa_window`, `GlobalBackbone` derinliği, MoE `bias_lr` cooldown, `--grad-checkpoint`)** + **Donanım-Algılamalı Rowwise FP8 Eğitim (`--fp8 auto|on|off|emulate`, `E4M3` Fwd / `E5M2` Bwd)** + **Saf JAX/TPU v6e Portu (Sıfır-Sync `@jax.jit` prefill, `jax.lax.fori_loop` bucketed decode, BF16 MoE & NVFP4 E2M1 QAD + Baking)** ve çift yönlü kayıpsız `.pt ↔ .npz` checkpoint çevirici.
+- **v2 ([SPEC_v2.md](SPEC_v2.md)):** Rekürsif **H-Net Dynamic Chunking** (`1-Stage` & `2-Stage`) + Autotuned `triton_causal_ema_scan` + **Plain 2L-FFN + Saf Pre-Norm** *(tek-fazlı eğitim, sıfır katlama hatası)* + **Sadeleştirilmiş Global Core (`1×ShortConv + Dar SWA + Tam-dX MoE`)** + **Byte-Grounded Chunk-Level MTP (`CMTP w=0.20`)** + **Kalıcı Sınırlı N-Aşamalı CUDA Graph + Graf-İçi Örnekleme Streaming Cache (`use_cache=True` varsayılan)** + **4 Fused Triton Attention/Decode Çekirdeği (`QKV+QKNorm+RoPE` BSHD, `HeadGateTranspose`, `ShortConvStep`, `MoEStepSingle`)** + **Opsiyonel Ölçekleme (`GQA`, `QK-Norm`, `rope_theta`, `swa_window`, `GlobalBackbone` derinliği, MoE `bias_lr` cooldown, `--grad-checkpoint`)** + **Donanım-Algılamalı Rowwise FP8 Eğitim (`--fp8 auto|on|off|emulate`, `E4M3` Fwd / `E5M2` Bwd)** + **Saf JAX/TPU v5e-8 & v6e Portu (`jax.shard_map` 8-çip Data Parallel `--jax-devices`, Sıfır-Sync `@jax.jit` prefill, `jax.lax.fori_loop` bucketed decode, BF16 MoE & NVFP4 E2M1 QAD + Baking)** ve çift yönlü kayıpsız `.pt ↔ .npz` checkpoint çevirici.
 
 ---
 
@@ -20,15 +20,16 @@ TAI/
 │   ├── jax_slm.py           # Sıfır Flax/Optax/Torch bağımlılıklı saf JAX/XLA v1.1 & v2 + JIT Prefill, jax.lax.cond/fori_loop Decode, Rowwise FP8, BF16 MoE & NVFP4 QAD + Baking
 │   ├── ckpt_convert.py      # Kayıpsız çift yönlü JAX (.npz uint16-BF16 + fp4_qad) <-> PyTorch (.pt strict=True) çevirici
 │   ├── data.py              # Ayrıştırılmış ByteSource (Memmap/Stream/TextFile) & lazy TorchBatchFeeder / JaxBatchFeeder
-│   └── trainer.py           # Birleşik PyTorch/Triton & Saf JAX/XLA eğitim motoru (TrainConfig + train(), --grad-accum, tam durum checkpoint/resume, canlı MoE loglama)
+│   └── trainer.py           # Birleşik PyTorch/Triton & Saf JAX/XLA eğitim motoru (TrainConfig + train(), shard_map çoklu-TPU DP, --grad-accum, tam durum checkpoint/resume, canlı MoE loglama)
 ├── scripts/
-│   ├── train_pretrain.py    # Tek birleşik pretraining CLI (--backend auto|torch|jax --model v1|v2 --grad-accum --fp8 --save-dir --resume)
+│   ├── train_pretrain.py    # Tek birleşik pretraining CLI (--backend auto|torch|jax --model v1|v2 --grad-accum --jax-devices --fp8 --save-dir --resume)
 │   └── train_fp4_qad.py     # BF16 Öğretmen -> NVFP4 E2M1 (Block=16) Öğrenci KL QAD damıtma (--backend auto|torch|jax)
 ├── tests/
 │   ├── test_data.py         # ByteSource (Memmap/Stream/TextFile), Torch/JAX BatchFeeder ve ayrıştırılmış eğitim testleri
 │   ├── test_kernels.py      # Triton kernel doğruluk, gradyan, BF16-SR ve hız testleri
 │   ├── test_streaming_v2.py # PyTorch v2 Streaming Cache (1-Stage/2-Stage N-Stage CUDA Graph, GQA 4x KV, FP32/BF16/FP4 parite & hız)
-│   └── test_jax_parity.py   # JAX primitif, v1/v2 tam model, katlama, .npz<->.pt round-trip, grad_checkpoint, JIT streaming ve NVFP4 QAD testleri
+│   ├── test_jax_parity.py   # JAX primitif, v1/v2 tam model, katlama, .npz<->.pt round-trip, grad_checkpoint, JIT streaming ve NVFP4 QAD testleri
+│   └── test_jax_dp.py       # 8-cihazlı sanal JAX shard_map Data Parallel parite, checkpoint/resume ve katlama testleri
 ├── SPEC.md                  # v1.1 mimari spesifikasyonu
 └── SPEC_v2.md               # v2 H-Net + Plain 2L-FFN + Pre-Norm + CMTP spesifikasyonu
 ```
@@ -62,7 +63,7 @@ model.enable_fp4_qad(True)   # NVFP4 E2M1 (Block=16) + STE (chunk_router & lm_he
 out = model.generate(idx, max_new_bytes=300)
 ```
 
-### Saf JAX / TPU v6e (Flax / Optax / PyTorch Olmadan)
+### Saf JAX / TPU v5e-8 & v6e (Flax / Optax / PyTorch Olmadan)
 
 ```python
 import jax, jax.numpy as jnp
@@ -98,16 +99,20 @@ python3 tests/test_data.py
 python3 tests/test_kernels.py
 python3 tests/test_streaming_v2.py
 python3 tests/test_jax_parity.py
+python3 tests/test_jax_dp.py
 
 # Pretraining (PyTorch/Triton CUDA Graph — varsayılan veya --backend torch; klasik 3->2 + SandwichNorm için: --fold --post-norm)
 python3 scripts/train_pretrain.py --backend torch --model v2 --seq-len 4096 --batch-size 4 --steps 1200
 
 # Ölçeklenmiş 2-Stage Pretraining (GQA + QK-Norm + Uzun RoPE/SWA + Derin Backbone + Activation Checkpointing + Rowwise FP8)
-# Not: `--fp8 auto` SM >= 8.9 & TPU v5e+/v6e'de Rowwise FP8 (E4M3 Fwd / E5M2 Bwd) açar, RTX 3050'de BF16'da kalır; `--fp8 emulate` ile test edilebilir.
+# Not: `--fp8 auto` SM >= 8.9 & TPU v6e+'da Rowwise FP8 (E4M3 Fwd / E5M2 Bwd) açar; TPU v5e ve RTX 3050'de BF16'da kalır; `--fp8 emulate` ile test edilebilir.
 python3 scripts/train_pretrain.py --backend auto --model v2 --target-ratios 3.0,4.0 --d-local 256 --d-global 512 --n-heads 8 --n-kv-heads 2 --qk-norm --rope-theta 500000 --swa-window 64 --num-core-layers 2 --num-global-layers 4 --grad-checkpoint --moe-bias-lr 0.005 --moe-bias-cooldown 0.10 --fp8 auto
 
 # Pretraining (Saf JAX/XLA — TPU v6e / GPU / CPU)
 python3 scripts/train_pretrain.py --backend jax --model v2 --seq-len 4096 --batch-size 16 --steps 1500
+
+# Kaggle TPU v5e-8 (8 Çekirdek Otomatik shard_map DP + Saf BF16 + Resume + Canlı MoE Loglama; --batch-size 8'in katı olmalı)
+python3 scripts/train_pretrain.py --backend jax --model v2 --seq-len 4096 --batch-size 16 --steps 10000 --fp8 auto --save-dir /kaggle/working/tai_slm_ckpt --save-every 500 --keep-last 3 --log-every 100 --resume auto
 
 # Colab / Google Drive Kesintiye Dayanıklı Eğitim (Optimizer momentum + adım + veri imleci + canlı MoE dağılımı + metrics.jsonl)
 python3 scripts/train_pretrain.py --backend auto --model v2 --seq-len 4096 --batch-size 8 --steps 10000 --save-dir /content/drive/MyDrive/tai_slm_ckpt --save-every 500 --keep-last 3 --log-every 100 --resume auto

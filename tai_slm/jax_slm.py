@@ -132,7 +132,7 @@ _FP8_E5M2_MAX_JAX = 57344.0
 
 
 def detect_jax_fp8_mode(requested: str = "auto") -> str:
-    """Donanim-algilamali JAX/XLA Rowwise FP8 modu (TPU v5e+/v6e & NVIDIA SM>=8.9)."""
+    """Donanim-algilamali JAX/XLA Rowwise FP8 modu (TPU v6e+ & NVIDIA SM>=8.9; TPU v5e BF16 kalir)."""
     req = str(requested).lower().strip()
     if req in ("off", "false", "0", "none"):
         return "off"
@@ -146,7 +146,7 @@ def detect_jax_fp8_mode(requested: str = "auto") -> str:
         kind = str(getattr(dev, "device_kind", "")).lower()
     except Exception:
         return "off"
-    if plat == "tpu" and any(tag in kind for tag in ("v5", "v6", "trillium", "v7", "ironwood")):
+    if plat == "tpu" and any(tag in kind for tag in ("v6", "trillium", "v7", "ironwood")):
         return "rowwise"
     if plat == "gpu" and any(
         tag in kind for tag in (
@@ -865,12 +865,11 @@ def init_v2_params(cfg: JaxV2Config, key: jax.Array, dtype=jnp.bfloat16):
                     )
                     for i in range(n_post - 1)
                 }
-        eye_in = jnp.eye(d_in, dtype=dtype)
         return {
             "enc_blocks": enc_blocks,
             "chunk_router": {
-                "w_q": {"weight": eye_in},
-                "w_k": {"weight": eye_in},
+                "w_q": {"weight": jnp.eye(d_in, dtype=dtype)},
+                "w_k": {"weight": jnp.array(jnp.eye(d_in, dtype=dtype), copy=True)},
             },
             "enc_to_inner": _init_linear(sk[3], d_inner, d_in, dtype),
             "inner": inner,

@@ -69,6 +69,7 @@ class TrainConfig:
     moe_bias_lr: float = 5e-3
     moe_bias_cooldown_frac: float = 0.10
     grad_checkpoint: bool = False
+    fp8: str = "auto"              # "auto" | "on" | "off" | "emulate"
 
 
 def resolve_backend(backend: str = "auto") -> str:
@@ -226,6 +227,7 @@ def train_torch(
         )
 
     model = build_model(tcfg.model, cfg).to(device=device, dtype=torch.bfloat16)
+    fp8_mode = model.enable_fp8_training(tcfg.fp8)
     if use_cuda_graph:
         model.set_dual_stream(False)
 
@@ -263,7 +265,8 @@ def train_torch(
     else:
         cg_str = "ON (2-Faz: [3L] + Katlanmış [F])"
     ga_str = f" | GA: {grad_accum} (Eff: {batch_size * seq_len * grad_accum // 1024}KB/step)" if grad_accum > 1 else ""
-    print(f"Optimizer    : BF16SRMuonHybrid (SR=ON) | CUDA Graph: {cg_str}{ga_str} | Steps: {max_steps}")
+    fp8_str = f" | FP8: {fp8_mode}" if fp8_mode != "off" else ""
+    print(f"Optimizer    : BF16SRMuonHybrid (SR=ON) | CUDA Graph: {cg_str}{fp8_str}{ga_str} | Steps: {max_steps}")
     print("-" * 98, flush=True)
 
     @torch.no_grad()
@@ -594,6 +597,7 @@ def train_jax(
         is_muon_param,
         count_params_jax,
         generate_jax,
+        detect_jax_fp8_mode,
     )
     from .ckpt_convert import save_jax_checkpoint
 
@@ -701,9 +705,12 @@ def train_jax(
     else:
         print(f"Model        : TAI-SLM v1.1 JAX ({cfg.patch_size}B BLT, seq={seq_len}, T={cfg.num_loops} Loop, {cfg.num_experts}E Top-{cfg.top_k})")
     print(f"Eğitim Param : {params_before/1e6:.2f}M (Muon: {n_muon/1e6:.2f}M @ 4B/p | AdamW: {n_adam/1e6:.2f}M @ 8B/p) | BF16: {mb_before:.2f} MB")
+    fp8_mode = detect_jax_fp8_mode(tcfg.fp8)
+    use_fp8 = fp8_mode != "off"
     jit_phase = "Tek-Fazlı @jax.jit (Baştan 2L [F])" if (is_v2 and not cfg.use_foldable_ffn) else "2-Fazlı @jax.jit"
     ga_str = f" | GA: {grad_accum} (Eff: {batch_size * seq_len * grad_accum // 1024}KB/step)" if grad_accum > 1 else ""
-    print(f"Optimizer    : JAX BF16SRMuonHybrid (SR=ON) | {jit_phase}{ga_str} | Steps: {max_steps}")
+    fp8_str = f" | FP8: {fp8_mode}" if use_fp8 else ""
+    print(f"Optimizer    : JAX BF16SRMuonHybrid (SR=ON) | {jit_phase}{fp8_str}{ga_str} | Steps: {max_steps}")
     print("-" * 98, flush=True)
 
     @jax.jit
@@ -712,6 +719,7 @@ def train_jax(
             _, total_loss, main_loss, aux = apply_jax_model(
                 tcfg.model, pr, s, cfg, x_m, targets=y_m, alpha=alpha,
                 use_mtp=True, return_loop_probs=True, return_logits=(not is_v2),
+                fp8_train=use_fp8,
             )
             return total_loss, (main_loss, aux)
 

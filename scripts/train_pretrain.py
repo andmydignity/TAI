@@ -73,6 +73,8 @@ def parse_args():
     p.add_argument("--moe-bias-lr", type=float, default=5e-3)
     p.add_argument("--moe-bias-cooldown", type=float, default=0.10)
     p.add_argument("--grad-checkpoint", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--fp8", choices=["auto", "on", "off", "emulate"], default="auto",
+                   help="Donanım-algılamalı Rowwise FP8 eğitim (auto: SM>=8.9 & TPU v5e+/v6e'de aktif, RTX 3050'de BF16)")
     a = p.parse_args()
     cfg = TrainConfig(
         backend=a.backend,
@@ -113,6 +115,7 @@ def parse_args():
         moe_bias_lr=a.moe_bias_lr,
         moe_bias_cooldown_frac=a.moe_bias_cooldown,
         grad_checkpoint=a.grad_checkpoint,
+        fp8=a.fp8,
     )
     train_src, val_src = None, None
     if a.hf_dataset:

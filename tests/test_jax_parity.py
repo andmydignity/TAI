@@ -19,7 +19,16 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from tai_slm import build_model, TAISLMConfig, TAISLMv2Config, triton_fp4_fakequant
+from tai_slm import (
+    build_model,
+    TAISLMConfig,
+    TAISLMv2Config,
+    triton_fp4_fakequant,
+    StreamByteSource,
+    TrainConfig,
+    train,
+    fp8_rowwise_linear,
+)
 from tai_slm.jax_slm import (
     JaxV1Config,
     JaxV2Config,
@@ -34,6 +43,8 @@ from tai_slm.jax_slm import (
     jax_fp4_e2m1_fakequant,
     bake_fp4_params_jax,
     fp4_qad_train_step_jax,
+    detect_jax_fp8_mode,
+    fp8_rowwise_linear_jax,
     muon_hybrid_step,
     prefill_v2_jax,
     decode_step_v2_jax,
@@ -658,8 +669,145 @@ def test_jax_fp4_qad_and_baking():
         save_jax_checkpoint(out_npz, arch="v2", cfg=cfg_q, params=sp, state=st_q, folded=True, fp4_qad=True)
         loaded = load_jax_checkpoint(out_npz)
         assert loaded["fp4_qad"] is True
-    print(f"  JAX FP4 QAD E2E JIT (3 adım) & .npz fp4_qad=True Round-Trip: OK! (loss={float(l_q):.4f}, w_delta={w_delta:.2e})")
-    print("\nTÜM JAX PARİTE, STREAMING CACHE, FP4 QAD VE CHECKPOINT TESTLERİ BAŞARIYLA GEÇTİ!")
+    print(f"  JAX FP4 QAD E2E JIT (3 adım) & .npz fp4_qad=True Round-Trip: OK! (loss={float(l_q):.4f}, w_delta={w_delta:.2e})\n")
+
+
+def test_jax_fp8_rowwise_training():
+    print("=== 7. TEST: Rowwise FP8 Eğitim Paritesi (PyTorch emulate vs JAX dot_general + GradCkpt + E2E train) ===")
+    assert detect_jax_fp8_mode("auto") == "off"
+    assert detect_jax_fp8_mode("on") == "rowwise"
+    assert detect_jax_fp8_mode("emulate") == "rowwise"
+
+    # 7a) Tensör düzeyinde Fwd (E4M3xE4M3) + Bwd (E5M2xE4M3) birebir parite
+    rng = np.random.default_rng(707)
+    x_np = rng.normal(0.0, 0.7, size=(2, 16, 64)).astype(np.float32)
+    w_np = rng.normal(0.0, 0.4, size=(48, 64)).astype(np.float32)
+    dy_np = rng.normal(0.0, 0.5, size=(2, 16, 48)).astype(np.float32)
+
+    xp = torch.tensor(x_np, dtype=torch.float32, requires_grad=True)
+    wp = torch.tensor(w_np, dtype=torch.float32, requires_grad=True)
+    yp = fp8_rowwise_linear(xp, wp, mode="emulate")
+    yp.backward(torch.tensor(dy_np, dtype=torch.float32))
+
+    xj = jnp.asarray(x_np, dtype=jnp.float32)
+    wj = jnp.asarray(w_np, dtype=jnp.float32)
+    dyj = jnp.asarray(dy_np, dtype=jnp.float32)
+    yj = fp8_rowwise_linear_jax(xj, wj)
+    gx_j, gw_j = jax.grad(
+        lambda a, b: jnp.sum(fp8_rowwise_linear_jax(a, b) * dyj), argnums=(0, 1)
+    )(xj, wj)
+
+    y_err = float(np.max(np.abs(yp.detach().numpy() - np.asarray(jax.device_get(yj)))))
+    dx_err = float(np.max(np.abs(xp.grad.numpy() - np.asarray(jax.device_get(gx_j)))))
+    dw_err = float(np.max(np.abs(wp.grad.numpy() - np.asarray(jax.device_get(gw_j)))))
+    assert max(y_err, dx_err, dw_err) < 1e-5, f"FP8 tensör paritesi bozuldu: {y_err}, {dx_err}, {dw_err}"
+    print(f"  Tensör Paritesi (E4M3/E5M2): Y={y_err:.2e} | dX={dx_err:.2e} | dW={dw_err:.2e}")
+
+    # 7b) Tam Model (1-Stage & 2-Stage GQA + grad_checkpoint=True) Fwd + Gradyan Paritesi
+    def _rel_cos(a, b):
+        af, bf = a.astype(np.float64).ravel(), b.astype(np.float64).ravel()
+        rel = float(np.linalg.norm(af - bf) / (np.linalg.norm(af) + 1e-12))
+        cos = float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1e-12))
+        return rel, cos
+
+    idx_np = rng.integers(0, 256, size=(2, 64), dtype=np.int32)
+    tgt_np = rng.integers(0, 256, size=(2, 64), dtype=np.int32)
+    idx_pt, tgt_pt = torch.from_numpy(idx_np).long(), torch.from_numpy(tgt_np).long()
+    idx_j, tgt_j = jnp.asarray(idx_np), jnp.asarray(tgt_np)
+
+    for label, kw in [
+        ("v2_1stage ", dict(vocab_size=256, seq_len=64, target_ratios=(4.0,), cap_factor=2.5, d_local=64, d_global=64, n_heads=4, d_expert=128, chunk_mtp_weight=0.0, grad_checkpoint=False)),
+        ("v2_2st_gqa", dict(vocab_size=256, seq_len=64, target_ratios=(2.0, 2.0), cap_factor=3.5, d_local=64, d_global=64, n_heads=8, n_kv_heads=2, use_qk_norm=True, swa_window=16, num_core_layers=2, num_global_layers=4, d_expert=128, chunk_mtp_weight=0.0, grad_checkpoint=False)),
+    ]:
+        torch.manual_seed(91)
+        mp = build_model("v2", kw).to("cpu", torch.float32)
+        mp.train()
+        with torch.no_grad():
+            base_lg, _, _, _ = mp(idx_pt, tgt_pt, use_mtp=True)
+        assert mp.enable_fp8_training("emulate") == "emulate"
+        assert mp.backbone.prelude.attn.head_gate.fp8_train is False
+        assert not hasattr(mp.lm_head, "fp8_train") and not hasattr(mp.stage.chunk_router.w_q, "fp8_train")
+
+        pt_lg, pt_tot, _, _ = mp(idx_pt, tgt_pt, use_mtp=True)
+        pt_tot.backward()
+
+        jcfg = JaxV2Config(**kw)
+        jp, js = torch_to_jax_params("v2", mp.state_dict(), jcfg)
+
+        def _j_loss(p, c_obj):
+            lg, tot, _, _ = apply_jax_model("v2", p, js, c_obj, idx_j, tgt_j, alpha=0.0, use_mtp=True, fp8_train=True)
+            return tot, lg
+
+        (j_tot, j_lg), j_grads = jax.value_and_grad(lambda p: _j_loss(p, jcfg), has_aux=True)(jp)
+
+        fp8_delta = float(np.max(np.abs(pt_lg.detach().numpy() - base_lg.numpy())))
+        assert fp8_delta > 1e-2, f"FP8 etkinlesmemis gorunuyor ({label}): {fp8_delta}"
+        loss_err = abs(float(pt_tot.detach()) - float(j_tot))
+        lg_rel, lg_cos = _rel_cos(pt_lg.detach().numpy(), np.asarray(jax.device_get(j_lg)))
+        g_enc_rel, g_enc_cos = _rel_cos(
+            mp.stage.enc_to_inner.weight.grad.numpy(),
+            np.asarray(jax.device_get(j_grads["stage"]["enc_to_inner"]["weight"])),
+        )
+        g_lm_rel, g_lm_cos = _rel_cos(
+            mp.lm_head.weight.grad.numpy(),
+            np.asarray(jax.device_get(j_grads["lm_head"]["weight"])),
+        )
+        g_cr_rel, g_cr_cos = _rel_cos(
+            mp.stage.chunk_router.w_q.weight.grad.numpy(),
+            np.asarray(jax.device_get(j_grads["stage"]["chunk_router"]["w_q"]["weight"])),
+        )
+
+        # grad_checkpoint=True + fp8_train=True TLS güvenlik kontrolü
+        jcfg_ck = JaxV2Config(**dict(kw, grad_checkpoint=True))
+        (j_tot_ck, _), j_grads_ck = jax.value_and_grad(lambda p: _j_loss(p, jcfg_ck), has_aux=True)(jp)
+        ck_loss_err = abs(float(j_tot) - float(j_tot_ck))
+        ck_grad_err = max(
+            float(jnp.max(jnp.abs(a - b)))
+            for a, b in zip(jax.tree_util.tree_leaves(j_grads), jax.tree_util.tree_leaves(j_grads_ck))
+        )
+
+        assert loss_err < 5e-3, f"FP8 tam model loss farki ({label}): {loss_err}"
+        assert lg_cos > 0.999 and lg_rel < 3e-2, f"FP8 tam model logit paritesi ({label}): cos={lg_cos}, rel={lg_rel}"
+        assert g_lm_cos > 0.999, f"FP8 lm_head grad paritesi ({label}): {g_lm_cos}"
+        assert g_cr_cos > 0.995, f"FP8 chunk_router grad paritesi ({label}): {g_cr_cos}"
+        assert g_enc_cos > 0.985, f"FP8 enc_to_inner grad paritesi ({label}): {g_enc_cos}"
+        assert ck_loss_err < 1e-6 and ck_grad_err < 1e-5, f"FP8+GradCkpt uyuşmazlığı ({label})"
+
+        # fp8_train=True sonrasi fp8_train=False cagrilarinda jax.checkpoint cache sizintisi olmamali
+        j_lg_off, _, _, _ = apply_jax_model("v2", jp, js, jcfg, idx_j, tgt_j, alpha=0.0, use_mtp=True, fp8_train=False)
+        off_err = float(np.max(np.abs(base_lg.numpy() - np.asarray(jax.device_get(j_lg_off)))))
+        assert off_err < 1e-4, f"FP8->BF16 jax.checkpoint cache sizintisi ({label}): {off_err}"
+        print(
+            f"  Tam Model FP8 ({label}): loss_err={loss_err:.2e} | lg_cos={lg_cos:.6f} | g_enc_cos={g_enc_cos:.6f} | "
+            f"g_lm_cos={g_lm_cos:.6f} | g_cr_cos={g_cr_cos:.6f} | ckpt_grad={ck_grad_err:.2e}"
+        )
+
+    # 7c) E2E 2 adımlık train(..., fp8='emulate') Torch CUDA Graph & JAX @jax.jit testi
+    docs = [f"Once upon a time #{i}, a small cat explored the sunlit garden with joy.\n" for i in range(400)]
+    with tempfile.TemporaryDirectory() as td:
+        for bk in (["torch", "jax"] if torch.cuda.is_available() else ["jax"]):
+            tr_s = StreamByteSource(lambda d=docs: iter(d), eos_bytes=b"\x00")
+            va_s = StreamByteSource(lambda d=docs: iter(d), eos_bytes=b"\x00")
+            res = train(
+                TrainConfig(
+                    backend=bk,
+                    model="v2",
+                    ckpt=os.path.join(td, f"fp8_{bk}.ckpt"),
+                    steps=2,
+                    batch_size=2,
+                    seq_len=128,
+                    d_local=64,
+                    d_global=64,
+                    d_expert=128,
+                    gen_bytes=0,
+                    fp8="emulate",
+                ),
+                train_source=tr_s,
+                val_source=va_s,
+            )
+            assert np.isfinite(res["val_loss"])
+    print("  E2E train(..., fp8='emulate') Torch & JAX: OK!\n")
+    print("TÜM JAX PARİTE, STREAMING CACHE, FP4 QAD, ROWWISE FP8 VE CHECKPOINT TESTLERİ BAŞARIYLA GEÇTİ!")
 
 
 if __name__ == "__main__":
@@ -669,3 +817,4 @@ if __name__ == "__main__":
     test_v2_jax_streaming_cache()
     test_grad_checkpoint_and_long_jax()
     test_jax_fp4_qad_and_baking()
+    test_jax_fp8_rowwise_training()

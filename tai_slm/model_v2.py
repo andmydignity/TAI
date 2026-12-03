@@ -8,6 +8,7 @@ from .kernels import (
     triton_causal_ema_scan,
     triton_cosine_boundary_prob,
     chunked_linear_cross_entropy,
+    detect_torch_fp8_mode,
 )
 from .model import (
     RMSNorm,
@@ -834,6 +835,27 @@ class TAISLMv2(nn.Module):
             elif isinstance(m, HierarchicalLoopedMoE):
                 m.fp4_qad = enabled
                 m._invalidate_caches()
+
+    def enable_fp8_training(self, mode: str = "auto") -> str:
+        """Donanim-algilamali Rowwise FP8 egitim (E4M3 fwd / E5M2 bwd) modunu acar."""
+        self._clear_stream_cg_cache()
+        try:
+            dev = next(self.parameters()).device
+        except StopIteration:
+            dev = torch.device("cpu")
+        eff = detect_torch_fp8_mode(dev, mode)
+        active = eff != "off"
+        for name, m in self.named_modules():
+            if isinstance(m, QADLinear):
+                is_sensitive = name.endswith("head_gate")
+                aligned = (
+                    (not is_sensitive)
+                    and m.in_features >= 16 and m.out_features >= 16
+                    and (m.in_features % 16 == 0) and (m.out_features % 16 == 0)
+                )
+                m.fp8_train = active and aligned
+                m._fp8_mode = eff if (active and aligned) else "off"
+        return eff
 
     def update_moe_biases(self):
         for c in self.backbone.all_cores:

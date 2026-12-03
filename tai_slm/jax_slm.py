@@ -127,6 +127,98 @@ def _linear(x: jnp.ndarray, w: jnp.ndarray) -> jnp.ndarray:
     return jnp.einsum("...i,oi->...o", x, w)
 
 
+_FP8_E4M3_MAX_JAX = 448.0
+_FP8_E5M2_MAX_JAX = 57344.0
+
+
+def detect_jax_fp8_mode(requested: str = "auto") -> str:
+    """Donanim-algilamali JAX/XLA Rowwise FP8 modu (TPU v5e+/v6e & NVIDIA SM>=8.9)."""
+    req = str(requested).lower().strip()
+    if req in ("off", "false", "0", "none"):
+        return "off"
+    if req in ("on", "true", "1", "emulate"):
+        return "rowwise"
+    if req != "auto":
+        raise ValueError(f"Gecersiz fp8 modu: {requested!r} ('auto', 'on', 'off', 'emulate' olmali)")
+    try:
+        dev = jax.devices()[0]
+        plat = str(getattr(dev, "platform", "")).lower()
+        kind = str(getattr(dev, "device_kind", "")).lower()
+    except Exception:
+        return "off"
+    if plat == "tpu" and any(tag in kind for tag in ("v5", "v6", "trillium", "v7", "ironwood")):
+        return "rowwise"
+    if plat == "gpu" and any(
+        tag in kind for tag in (
+            "h100", "h200", "b100", "b200", "gb200", "l4", "l40",
+            "4090", "4080", "4070", "4060", "5090", "5080", "5070",
+            "rtx 40", "rtx 50", "ada", "hopper", "blackwell",
+        )
+    ):
+        return "rowwise"
+    return "off"
+
+
+def _fp8_rowwise_mm_impl(x_2d: jnp.ndarray, w_2d: jnp.ndarray) -> jnp.ndarray:
+    sx = jnp.maximum(jnp.max(jnp.abs(x_2d), axis=-1, keepdims=True).astype(jnp.float32) / _FP8_E4M3_MAX_JAX, 1e-12)
+    x_q = jnp.clip(x_2d.astype(jnp.float32) / sx, -_FP8_E4M3_MAX_JAX, _FP8_E4M3_MAX_JAX).astype(jnp.float8_e4m3fn)
+    sw = jnp.maximum(jnp.max(jnp.abs(w_2d), axis=-1, keepdims=True).astype(jnp.float32) / _FP8_E4M3_MAX_JAX, 1e-12)
+    w_q = jnp.clip(w_2d.astype(jnp.float32) / sw, -_FP8_E4M3_MAX_JAX, _FP8_E4M3_MAX_JAX).astype(jnp.float8_e4m3fn)
+    mm = jax.lax.dot_general(x_q, w_q, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
+    return (mm * (sx * sw.T)).astype(x_2d.dtype)
+
+
+@jax.custom_vjp
+def _fp8_rowwise_mm_jax(x_2d: jnp.ndarray, w_2d: jnp.ndarray) -> jnp.ndarray:
+    return _fp8_rowwise_mm_impl(x_2d, w_2d)
+
+
+def _fp8_mm_fwd(x_2d: jnp.ndarray, w_2d: jnp.ndarray):
+    return _fp8_rowwise_mm_impl(x_2d, w_2d), (x_2d, w_2d)
+
+
+def _fp8_mm_bwd(res, dy_2d: jnp.ndarray):
+    x_2d, w_2d = res
+    s_dy = jnp.maximum(jnp.max(jnp.abs(dy_2d), axis=-1, keepdims=True).astype(jnp.float32) / _FP8_E5M2_MAX_JAX, 1e-12)
+    dy_q = jnp.clip(dy_2d.astype(jnp.float32) / s_dy, -_FP8_E5M2_MAX_JAX, _FP8_E5M2_MAX_JAX).astype(jnp.float8_e5m2)
+    s_wt = jnp.maximum(jnp.max(jnp.abs(w_2d), axis=0, keepdims=True).astype(jnp.float32) / _FP8_E4M3_MAX_JAX, 1e-12)
+    w_col_q = jnp.clip(w_2d.astype(jnp.float32) / s_wt, -_FP8_E4M3_MAX_JAX, _FP8_E4M3_MAX_JAX).astype(jnp.float8_e4m3fn)
+    dx = (
+        jax.lax.dot_general(dy_q, w_col_q, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+        * (s_dy * s_wt)
+    ).astype(x_2d.dtype)
+
+    s_dyt = jnp.maximum(jnp.max(jnp.abs(dy_2d), axis=0, keepdims=True).astype(jnp.float32) / _FP8_E5M2_MAX_JAX, 1e-12)
+    dy_col_q = jnp.clip(dy_2d.astype(jnp.float32) / s_dyt, -_FP8_E5M2_MAX_JAX, _FP8_E5M2_MAX_JAX).astype(jnp.float8_e5m2)
+    s_xt = jnp.maximum(jnp.max(jnp.abs(x_2d), axis=0, keepdims=True).astype(jnp.float32) / _FP8_E4M3_MAX_JAX, 1e-12)
+    x_col_q = jnp.clip(x_2d.astype(jnp.float32) / s_xt, -_FP8_E4M3_MAX_JAX, _FP8_E4M3_MAX_JAX).astype(jnp.float8_e4m3fn)
+    dw = (
+        jax.lax.dot_general(dy_col_q, x_col_q, (((0,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+        * (s_dyt.T * s_xt)
+    ).astype(w_2d.dtype)
+    return dx, dw
+
+
+_fp8_rowwise_mm_jax.defvjp(_fp8_mm_fwd, _fp8_mm_bwd)
+
+
+def fp8_rowwise_linear_jax(x: jnp.ndarray, w: jnp.ndarray) -> jnp.ndarray:
+    """Saf JAX/XLA Rowwise FP8 Linear: Fwd E4M3 x E4M3, Bwd E5M2 x E4M3."""
+    k_dim = x.shape[-1]
+    n_dim = w.shape[0]
+    x_2d = x.reshape(-1, k_dim)
+    m_dim = x_2d.shape[0]
+    if m_dim < 16 or k_dim < 16 or n_dim < 16 or (m_dim % 16 != 0) or (k_dim % 16 != 0) or (n_dim % 16 != 0):
+        return _linear(x, w)
+    return _fp8_rowwise_mm_jax(x_2d, w).reshape(*x.shape[:-1], n_dim)
+
+
+def _linear_q(x: jnp.ndarray, w: jnp.ndarray, fp8_train: bool = False) -> jnp.ndarray:
+    if fp8_train:
+        return fp8_rowwise_linear_jax(x, w)
+    return _linear(x, w)
+
+
 def rms_norm(x: jnp.ndarray, weight: jnp.ndarray, eps: float = 1e-6) -> jnp.ndarray:
     orig_dtype = x.dtype
     xf = x.astype(jnp.float32)
@@ -255,35 +347,43 @@ def jax_sparse_moe(
 # =========================================================
 # 2. Blok Uygulamaları (FoldableFFN, GatedAttn, Conv, Core)
 # =========================================================
-def _jax_plain_2l_ffn_raw(x: jnp.ndarray, w1: jnp.ndarray, w_down: jnp.ndarray) -> jnp.ndarray:
+def _jax_plain_2l_ffn_raw(x: jnp.ndarray, w1: jnp.ndarray, w_down: jnp.ndarray, fp8_train: bool = False) -> jnp.ndarray:
     """Plain 2L-FFN: XLA remat politikasıyla h1=silu(z1) HBM'de saklanmaz."""
-    return _linear(jax.nn.silu(_linear(x, w1)), w_down)
+    return _linear_q(jax.nn.silu(_linear_q(x, w1, fp8_train)), w_down, fp8_train)
 
 
 _jax_plain_2l_ffn = jax.checkpoint(
-    _jax_plain_2l_ffn_raw,
+    lambda x_, w1_, wd_: _jax_plain_2l_ffn_raw(x_, w1_, wd_, fp8_train=False),
+    policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable,
+)
+_jax_plain_2l_ffn_fp8 = jax.checkpoint(
+    lambda x_, w1_, wd_: _jax_plain_2l_ffn_raw(x_, w1_, wd_, fp8_train=True),
     policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable,
 )
 
 
-def jax_foldable_ffn(x: jnp.ndarray, p: dict, alpha: jax.Array, use_ffn_remat: bool = True) -> jnp.ndarray:
+def jax_foldable_ffn(
+    x: jnp.ndarray, p: dict, alpha: jax.Array, use_ffn_remat: bool = True, fp8_train: bool = False
+) -> jnp.ndarray:
     if "w_down_folded" in p:
-        fn = _jax_plain_2l_ffn if use_ffn_remat else _jax_plain_2l_ffn_raw
-        return fn(x, p["w1"]["weight"], p["w_down_folded"]["weight"])
-    h1 = jax.nn.silu(_linear(x, p["w1"]["weight"]))
-    z2 = _linear(h1, p["w2"]["weight"])
+        if use_ffn_remat:
+            fn = _jax_plain_2l_ffn_fp8 if fp8_train else _jax_plain_2l_ffn
+            return fn(x, p["w1"]["weight"], p["w_down_folded"]["weight"])
+        return _jax_plain_2l_ffn_raw(x, p["w1"]["weight"], p["w_down_folded"]["weight"], fp8_train=fp8_train)
+    h1 = jax.nn.silu(_linear_q(x, p["w1"]["weight"], fp8_train))
+    z2 = _linear_q(h1, p["w2"]["weight"], fp8_train)
     a = jnp.asarray(alpha, dtype=z2.dtype)
     h2 = a * jax.nn.silu(z2) + (jnp.asarray(1.0, dtype=z2.dtype) - a) * z2
-    return _linear(h2, p["w3"]["weight"])
+    return _linear_q(h2, p["w3"]["weight"], fp8_train)
 
 
-def _project_qkv_jax(x: jnp.ndarray, p: dict, n_heads: int, n_kv_heads: int = None):
+def _project_qkv_jax(x: jnp.ndarray, p: dict, n_heads: int, n_kv_heads: int = None, fp8_train: bool = False):
     B, S, D = x.shape
     head_dim = D // n_heads
     n_kv = n_heads if n_kv_heads is None else int(n_kv_heads)
     q_dim = D
     kv_dim = n_kv * head_dim
-    qkv = _linear(x, p["qkv"]["weight"])
+    qkv = _linear_q(x, p["qkv"]["weight"], fp8_train)
     q = qkv[..., :q_dim].reshape(B, S, n_heads, head_dim)
     k = qkv[..., q_dim : q_dim + kv_dim].reshape(B, S, n_kv, head_dim)
     v = qkv[..., q_dim + kv_dim :].reshape(B, S, n_kv, head_dim)
@@ -301,13 +401,14 @@ def jax_head_wise_gated_attention(
     rope_cache: tuple = None,
     n_kv_heads: int = None,
     rope_theta: float = 10000.0,
+    fp8_train: bool = False,
 ) -> jnp.ndarray:
     B, S, D = x.shape
     head_dim = D // n_heads
     partial_ratio = 1.0 if window_size is not None else 0.5
     cos, sin = rope_cache if rope_cache is not None else build_rope_cache(S, head_dim, base=rope_theta)
 
-    q, k, v = _project_qkv_jax(x, p, n_heads, n_kv_heads=n_kv_heads)
+    q, k, v = _project_qkv_jax(x, p, n_heads, n_kv_heads=n_kv_heads, fp8_train=fp8_train)
     q = apply_rotary_emb(q, cos, sin, partial_ratio=partial_ratio)
     k = apply_rotary_emb(k, cos, sin, partial_ratio=partial_ratio)
 
@@ -320,14 +421,14 @@ def jax_head_wise_gated_attention(
 
     gate = jax.nn.sigmoid(_linear(x, p["head_gate"]["weight"]).astype(jnp.float32)).astype(x.dtype)[..., None]
     out = (out * gate).reshape(B, S, D)
-    return _linear(out, p["proj"]["weight"])
+    return _linear_q(out, p["proj"]["weight"], fp8_train)
 
 
-def jax_gated_shortconv_layer(x: jnp.ndarray, p: dict) -> jnp.ndarray:
-    in_proj = _linear(x, p["in_proj"]["weight"])
+def jax_gated_shortconv_layer(x: jnp.ndarray, p: dict, fp8_train: bool = False) -> jnp.ndarray:
+    in_proj = _linear_q(x, p["in_proj"]["weight"], fp8_train)
     v, gate = jnp.split(in_proj, 2, axis=-1)
     y = jax_gated_shortconv(v, gate, p["conv_w"])
-    return _linear(y, p["out_proj"]["weight"])
+    return _linear_q(y, p["out_proj"]["weight"], fp8_train)
 
 
 def jax_local_byte_block(
@@ -337,22 +438,29 @@ def jax_local_byte_block(
     swa_window: int,
     alpha: jax.Array,
     rope_cache: tuple = None,
+    fp8_train: bool = False,
 ) -> jnp.ndarray:
     x = x + jax_head_wise_gated_attention(
-        rms_norm(x, p["n1"]["weight"]), p["attn"], n_heads, window_size=swa_window, rope_cache=rope_cache
+        rms_norm(x, p["n1"]["weight"]), p["attn"], n_heads, window_size=swa_window, rope_cache=rope_cache,
+        fp8_train=fp8_train,
     )
-    x = x + jax_foldable_ffn(rms_norm(x, p["n2"]["weight"]), p["ffn"], alpha)
+    x = x + jax_foldable_ffn(rms_norm(x, p["n2"]["weight"]), p["ffn"], alpha, fp8_train=fp8_train)
     return x
 
 
-def jax_local_conv_block(x: jnp.ndarray, p: dict, alpha: jax.Array, use_ffn_remat: bool = True) -> jnp.ndarray:
-    x = x + jax_gated_shortconv_layer(rms_norm(x, p["n1"]["weight"]), p["conv"])
-    x = x + jax_foldable_ffn(rms_norm(x, p["n2"]["weight"]), p["ffn"], alpha, use_ffn_remat=use_ffn_remat)
+def jax_local_conv_block(
+    x: jnp.ndarray, p: dict, alpha: jax.Array, use_ffn_remat: bool = True, fp8_train: bool = False
+) -> jnp.ndarray:
+    x = x + jax_gated_shortconv_layer(rms_norm(x, p["n1"]["weight"]), p["conv"], fp8_train=fp8_train)
+    x = x + jax_foldable_ffn(rms_norm(x, p["n2"]["weight"]), p["ffn"], alpha, use_ffn_remat=use_ffn_remat, fp8_train=fp8_train)
     return x
 
 
 _jax_local_conv_block_ckpt = jax.checkpoint(
-    lambda x_, p_, a_: jax_local_conv_block(x_, p_, a_, use_ffn_remat=False)
+    lambda x_, p_, a_: jax_local_conv_block(x_, p_, a_, use_ffn_remat=False, fp8_train=False)
+)
+_jax_local_conv_block_ckpt_fp8 = jax.checkpoint(
+    lambda x_, p_, a_: jax_local_conv_block(x_, p_, a_, use_ffn_remat=False, fp8_train=True)
 )
 
 
@@ -365,13 +473,18 @@ def jax_global_sandwich_block(
     n_kv_heads: int = None,
     rope_theta: float = 10000.0,
     use_ffn_remat: bool = True,
+    fp8_train: bool = False,
 ) -> jnp.ndarray:
     h_attn = jax_head_wise_gated_attention(
         rms_norm(x, p["pre_norm1"]["weight"]), p["attn"], n_heads, window_size=None,
         rope_cache=rope_cache, n_kv_heads=n_kv_heads, rope_theta=rope_theta,
+        fp8_train=fp8_train,
     )
     x = x + _opt_norm(h_attn, p, "post_norm1")
-    h_ffn = jax_foldable_ffn(rms_norm(x, p["pre_norm2"]["weight"]), p["ffn"], alpha, use_ffn_remat=use_ffn_remat)
+    h_ffn = jax_foldable_ffn(
+        rms_norm(x, p["pre_norm2"]["weight"]), p["ffn"], alpha,
+        use_ffn_remat=use_ffn_remat, fp8_train=fp8_train,
+    )
     x = x + _opt_norm(h_ffn, p, "post_norm2")
     return x
 
@@ -389,9 +502,10 @@ def jax_hierarchical_moe(
     cooldown_lambda: float = 0.4,
     detach_input: bool = True,
     use_ffn_remat: bool = True,
+    fp8_train: bool = False,
 ):
     B, S, D = x.shape
-    shared_out = jax_foldable_ffn(x, p["shared_manager"], alpha, use_ffn_remat=use_ffn_remat)
+    shared_out = jax_foldable_ffn(x, p["shared_manager"], alpha, use_ffn_remat=use_ffn_remat, fp8_train=fp8_train)
 
     # Zero-Cat Router: (B, S, 2*D) FP32 kopyası açmadan ağırlığı [W_x, W_s] ayırıp ortak normla ölçekle
     rw = p["router"]["weight"].astype(jnp.float32)
@@ -458,20 +572,27 @@ def jax_looped_core_block(
     n_kv_heads: int = None,
     rope_theta: float = 10000.0,
     use_ffn_remat: bool = True,
+    fp8_train: bool = False,
 ):
     if prev_state is not None and "cross_pass_gate" in p:
         gate_in = jnp.concatenate([x, prev_state], axis=-1)
-        g_msg = jax.nn.sigmoid(_linear(gate_in, p["cross_pass_gate"]["weight"]).astype(jnp.float32)).astype(x.dtype)
+        g_msg = jax.nn.sigmoid(_linear_q(gate_in, p["cross_pass_gate"]["weight"], fp8_train).astype(jnp.float32)).astype(x.dtype)
         x = x + jnp.asarray(0.25, dtype=x.dtype) * g_msg * prev_state
 
-    x = x + _opt_norm(jax_gated_shortconv_layer(rms_norm(x + step_emb, p["n_c1_in"]["weight"]), p["conv1"]), p, "n_c1_out")
+    x = x + _opt_norm(
+        jax_gated_shortconv_layer(rms_norm(x + step_emb, p["n_c1_in"]["weight"]), p["conv1"], fp8_train=fp8_train),
+        p, "n_c1_out",
+    )
     if "conv2" in p:
-        x = x + _opt_norm(jax_gated_shortconv_layer(rms_norm(x, p["n_c2_in"]["weight"]), p["conv2"]), p, "n_c2_out")
+        x = x + _opt_norm(
+            jax_gated_shortconv_layer(rms_norm(x, p["n_c2_in"]["weight"]), p["conv2"], fp8_train=fp8_train),
+            p, "n_c2_out",
+        )
     x = x + _opt_norm(
         jax_head_wise_gated_attention(
             rms_norm(x, p["n_swa_in"]["weight"]), p["swa"], n_heads,
             window_size=swa_window, rope_cache=swa_rope_cache,
-            n_kv_heads=n_kv_heads, rope_theta=rope_theta,
+            n_kv_heads=n_kv_heads, rope_theta=rope_theta, fp8_train=fp8_train,
         ),
         p, "n_swa_out",
     )
@@ -487,6 +608,7 @@ def jax_looped_core_block(
         valid_mask=valid_mask,
         detach_input=detach_moe_input,
         use_ffn_remat=use_ffn_remat,
+        fp8_train=fp8_train,
     )
     x = x + _opt_norm(moe_out, p, "n_moe_out")
     return x, cur_probs, pass_load
@@ -858,7 +980,7 @@ def chunked_linear_ce_jax(
     return total_nll / jnp.maximum(total_cnt, 1.0)
 
 
-def _compute_losses_and_mtp(dec_norm, logits, params, targets, base_extra_loss, use_mtp: bool):
+def _compute_losses_and_mtp(dec_norm, logits, params, targets, base_extra_loss, use_mtp: bool, fp8_train: bool = False):
     lm_w = params["lm_head"]["weight"]
     if logits is not None:
         main_loss = _cross_entropy_loss(logits, targets)
@@ -871,7 +993,7 @@ def _compute_losses_and_mtp(dec_norm, logits, params, targets, base_extra_loss, 
         for k_idx in range(n_mtp):
             shift = k_idx + 1
             proj_w = params["mtp_projs"][str(k_idx)]["0"]["weight"]
-            mtp_h = mtp_h + jax.nn.silu(_linear(mtp_h, proj_w))
+            mtp_h = mtp_h + jax.nn.silu(_linear_q(mtp_h, proj_w, fp8_train))
             mtp_l = chunked_linear_ce_jax(mtp_h[:, :-shift, :], lm_w, targets[:, shift:], chunk_size=1024)
             loss = loss + (0.25 / float(n_mtp)) * mtp_l
     return loss, main_loss
@@ -893,6 +1015,7 @@ def _apply_global_backbone(
     n_kv_heads: int = None,
     rope_theta: float = 10000.0,
     grad_checkpoint: bool = False,
+    fp8_train: bool = False,
 ):
     d_global = bp["global_out_norm"]["weight"].shape[0]
     g_rope = build_rope_cache(z.shape[1], d_global // n_heads, base=rope_theta)
@@ -919,7 +1042,7 @@ def _apply_global_backbone(
     def _sandwich_fn(x_, p_, a_, rc_):
         return jax_global_sandwich_block(
             x_, p_, n_heads, a_, rope_cache=rc_, n_kv_heads=n_kv_heads, rope_theta=rope_theta,
-            use_ffn_remat=use_ffn_remat,
+            use_ffn_remat=use_ffn_remat, fp8_train=fp8_train,
         )
 
     def _core_fn(x_, se_, p_, s_, a_, ps_, pp_, vm_, rc_):
@@ -928,6 +1051,7 @@ def _apply_global_backbone(
             prev_state=ps_, prev_probs=pp_, valid_mask=vm_,
             detach_moe_input=detach_moe_input, swa_rope_cache=rc_,
             n_kv_heads=n_kv_heads, rope_theta=rope_theta, use_ffn_remat=use_ffn_remat,
+            fp8_train=fp8_train,
         )
 
     if grad_checkpoint:
@@ -977,6 +1101,7 @@ def apply_v1(
     alpha: jax.Array = 1.0,
     use_mtp: bool = True,
     return_loop_probs: bool = False,
+    fp8_train: bool = False,
 ):
     B, S = idx.shape
     P = S // cfg.patch_size
@@ -985,41 +1110,49 @@ def apply_v1(
     loc_rope = build_rope_cache(S, cfg.d_local // cfg.n_heads)
     h = params["byte_emb"]["weight"][idx]
     for i in range(len(params["enc_blocks"])):
-        h = jax_local_byte_block(h, params["enc_blocks"][str(i)], cfg.n_heads, swa_window=64, alpha=alpha_arr, rope_cache=loc_rope)
+        h = jax_local_byte_block(
+            h, params["enc_blocks"][str(i)], cfg.n_heads, swa_window=64, alpha=alpha_arr, rope_cache=loc_rope,
+            fp8_train=fp8_train,
+        )
 
     h_p = h.reshape(B, P, cfg.patch_size, cfg.d_local)
     h_p_pos = h_p + params["patch_in_pos"]["weight"].reshape(1, 1, cfg.patch_size, cfg.d_local)
     w = jax.nn.softmax(_linear(h_p_pos, params["patch_pool_attn"]["weight"]).astype(jnp.float32), axis=2).astype(h.dtype)
     pooled = jnp.sum(h_p_pos * w, axis=2)
     last_b = h_p[:, :, -1, :]
-    g = _linear(jnp.concatenate([pooled, last_b], axis=-1), params["enc_to_global"]["weight"])
+    g = _linear_q(jnp.concatenate([pooled, last_b], axis=-1), params["enc_to_global"]["weight"], fp8_train)
 
     moe_state = state["core"]["moe"]
     g, avg_loads, loop_probs = _apply_global_backbone(
         g, params, moe_state,
         alpha=alpha_arr, n_heads=cfg.n_heads, num_experts=cfg.num_experts,
         top_k=cfg.top_k, num_loops=cfg.num_loops, swa_window=min(32, P),
-        valid_mask=None, return_loop_probs=return_loop_probs,
+        valid_mask=None, return_loop_probs=return_loop_probs, fp8_train=fp8_train,
     )
     avg_load = avg_loads[0]
 
     bos = jnp.broadcast_to(params["bos_patch"], (B, 1, cfg.d_global))
     shifted_g = jnp.concatenate([bos, g[:, :-1, :]], axis=1)
-    g_loc = _linear(shifted_g, params["global_to_local"]["weight"])
+    g_loc = _linear_q(shifted_g, params["global_to_local"]["weight"], fp8_train)
     g_exp = (g_loc[:, :, None, :] + params["dec_in_patch_pos"]["weight"].reshape(1, 1, cfg.patch_size, cfg.d_local)).reshape(
         B, S, cfg.d_local
     )
 
     dec_h = h + g_exp
     for i in range(len(params["dec_blocks"])):
-        dec_h = jax_local_byte_block(dec_h, params["dec_blocks"][str(i)], cfg.n_heads, swa_window=64, alpha=alpha_arr, rope_cache=loc_rope)
+        dec_h = jax_local_byte_block(
+            dec_h, params["dec_blocks"][str(i)], cfg.n_heads, swa_window=64, alpha=alpha_arr, rope_cache=loc_rope,
+            fp8_train=fp8_train,
+        )
     dec_norm = rms_norm(dec_h, params["out_norm"]["weight"])
     logits = _linear(dec_norm, params["lm_head"]["weight"])
 
     loss = None
     main_loss = None
     if targets is not None:
-        loss, main_loss = _compute_losses_and_mtp(dec_norm, logits, params, targets, jnp.asarray(0.0, dtype=jnp.float32), use_mtp)
+        loss, main_loss = _compute_losses_and_mtp(
+            dec_norm, logits, params, targets, jnp.asarray(0.0, dtype=jnp.float32), use_mtp, fp8_train=fp8_train
+        )
 
     aux = {
         "avg_expert_load": jax.lax.stop_gradient(avg_load),
@@ -1040,16 +1173,18 @@ def _apply_hnet_stage(
     valid_mask: jnp.ndarray = None,
     return_loop_probs: bool = False,
     return_chunk_info: bool = False,
+    fp8_train: bool = False,
 ):
     B, L, _ = x.shape
     num_stages = len(cfg.target_ratios)
     target_ratio = cfg.target_ratios[stage_idx]
     m_cap = compute_m_cap(max_in_len, target_ratio, cap_factor=cfg.cap_factor, align=64)
-    local_blk_fn = _jax_local_conv_block_ckpt if cfg.grad_checkpoint else jax_local_conv_block
+    local_blk_ckpt = _jax_local_conv_block_ckpt_fp8 if fp8_train else _jax_local_conv_block_ckpt
 
     h = x
     for i in range(len(sp["enc_blocks"])):
-        h = local_blk_fn(h, sp["enc_blocks"][str(i)], alpha)
+        blk_p = sp["enc_blocks"][str(i)]
+        h = local_blk_ckpt(h, blk_p, alpha) if cfg.grad_checkpoint else jax_local_conv_block(h, blk_p, alpha, fp8_train=fp8_train)
 
     # ChunkRouter (FP32 kosinüs sınır tahmini)
     wq = sp["chunk_router"]["w_q"]["weight"].astype(jnp.float32)
@@ -1083,7 +1218,7 @@ def _apply_hnet_stage(
     # bias=False gereği scatter sonrası enc_to_inner ve gather öncesi inner_to_dec özdeştir
     d_in = h.shape[-1]
     h_packed = jnp.zeros((B, cur_cap + 1, d_in), dtype=h.dtype).at[b_idx, dst].set(h)[:, :cur_cap, :]
-    z_packed = _linear(h_packed, sp["enc_to_inner"]["weight"])
+    z_packed = _linear_q(h_packed, sp["enc_to_inner"]["weight"], fp8_train)
     p_packed = jnp.ones((B, cur_cap + 1), dtype=jnp.float32).at[b_idx, dst].set(p)[:, :cur_cap]
     inner_valid_mask = jnp.arange(cur_cap, dtype=jnp.int32)[None, :] < M_b[:, None]
 
@@ -1092,6 +1227,7 @@ def _apply_hnet_stage(
             z_packed, sp["inner"], backbone_state, cfg,
             stage_idx=stage_idx + 1, max_in_len=m_cap, alpha=alpha,
             valid_mask=inner_valid_mask, return_loop_probs=return_loop_probs,
+            fp8_train=fp8_train,
         )
     else:
         o_inner, avg_loads, loop_probs = _apply_global_backbone(
@@ -1101,21 +1237,23 @@ def _apply_hnet_stage(
             valid_mask=inner_valid_mask, return_loop_probs=return_loop_probs,
             detach_moe_input=cfg.detach_moe_input, n_kv_heads=cfg.n_kv_heads,
             rope_theta=cfg.rope_theta, grad_checkpoint=cfg.grad_checkpoint,
+            fp8_train=fp8_train,
         )
         inner_ratio_loss = jnp.asarray(0.0, dtype=jnp.float32)
         inner_stats = ()
 
     o_smooth = jax_causal_ema_scan(o_inner, p_packed)
-    o_dec_chunks = _linear(o_smooth, sp["inner_to_dec"]["weight"])
+    o_dec_chunks = _linear_q(o_smooth, sp["inner_to_dec"]["weight"], fp8_train)
     o_up_dec = jnp.take_along_axis(o_dec_chunks, m_t[..., None], axis=1)
 
     c_t = jnp.where(valid_b, p, 1.0 - p)
     ste_c = (c_t + jax.lax.stop_gradient(1.0 - c_t)).astype(h.dtype)[..., None]
-    dec_in = _linear(h, sp["enc_res"]["weight"]) + ste_c * o_up_dec
+    dec_in = _linear_q(h, sp["enc_res"]["weight"], fp8_train) + ste_c * o_up_dec
 
     dec_h = dec_in
     for i in range(len(sp["dec_blocks"])):
-        dec_h = local_blk_fn(dec_h, sp["dec_blocks"][str(i)], alpha)
+        blk_p = sp["dec_blocks"][str(i)]
+        dec_h = local_blk_ckpt(dec_h, blk_p, alpha) if cfg.grad_checkpoint else jax_local_conv_block(dec_h, blk_p, alpha, fp8_train=fp8_train)
 
     N = target_ratio
     if valid_mask is not None:
@@ -1149,6 +1287,7 @@ def apply_v2(
     use_mtp: bool = True,
     return_loop_probs: bool = False,
     return_logits: bool = True,
+    fp8_train: bool = False,
 ):
     alpha_arr = jnp.asarray(alpha, dtype=jnp.float32)
     h = params["byte_emb"]["weight"][idx]
@@ -1164,12 +1303,14 @@ def apply_v2(
             h, params["stage"], backbone_state, cfg,
             stage_idx=0, max_in_len=cfg.seq_len, alpha=alpha_arr,
             valid_mask=None, return_loop_probs=return_loop_probs, return_chunk_info=True,
+            fp8_train=fp8_train,
         )
     else:
         dec_h, ratio_loss, avg_loads, loop_probs, stage_stats = _apply_hnet_stage(
             h, params["stage"], backbone_state, cfg,
             stage_idx=0, max_in_len=cfg.seq_len, alpha=alpha_arr,
             valid_mask=None, return_loop_probs=return_loop_probs, return_chunk_info=False,
+            fp8_train=fp8_train,
         )
     dec_norm = rms_norm(dec_h, params["out_norm"]["weight"])
     logits = _linear(dec_norm, params["lm_head"]["weight"]) if (return_logits or targets is None) else None
@@ -1179,7 +1320,9 @@ def apply_v2(
     cmtp_loss = jnp.asarray(0.0, dtype=jnp.float32)
     if targets is not None:
         extra = jnp.asarray(cfg.ratio_loss_weight, dtype=jnp.float32) * ratio_loss
-        loss, main_loss = _compute_losses_and_mtp(dec_norm, logits, params, targets, extra, use_mtp)
+        loss, main_loss = _compute_losses_and_mtp(
+            dec_norm, logits, params, targets, extra, use_mtp, fp8_train=fp8_train
+        )
         if need_cmtp:
             o_inner, dst, cur_cap = chunk_info
             B, L = idx.shape
@@ -1331,16 +1474,23 @@ def apply_jax_model(
     return_loop_probs: bool = False,
     return_logits: bool = True,
     fp4_qad: bool = False,
+    fp8_train: bool = False,
 ):
     eff_params = quantize_params_fp4_qad_jax(params, ste=True) if fp4_qad else params
     ver = str(version).lower().strip()
+    use_fp8 = bool(fp8_train) and (not fp4_qad)
     if ver in ("v2", "v2.0", "2"):
         return apply_v2(
             eff_params, state, cfg, idx,
             targets=targets, alpha=alpha, use_mtp=use_mtp,
             return_loop_probs=return_loop_probs, return_logits=return_logits,
+            fp8_train=use_fp8,
         )
-    return apply_v1(eff_params, state, cfg, idx, targets=targets, alpha=alpha, use_mtp=use_mtp, return_loop_probs=return_loop_probs)
+    return apply_v1(
+        eff_params, state, cfg, idx,
+        targets=targets, alpha=alpha, use_mtp=use_mtp, return_loop_probs=return_loop_probs,
+        fp8_train=use_fp8,
+    )
 
 
 def update_moe_biases_jax(

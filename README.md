@@ -3,7 +3,7 @@
 Tokenizer'sız (ham UTF-8 byte akışı, `vocab=256`), az parametreyle yüksek veri/bellek verimliliği, olay-güdümlü akışkan çıkarım ve 4-bit (NVFP4 E2M1) dağıtım için tasarlanmış bağımsız proto-library paketi.
 
 - **v1.1 ([SPEC.md](SPEC.md)):** Sabit 16-Byte BLT + 2-Tur Looped Sparse MoE (`8E Top-2`, Aux-Loss-Free Dynamic Bias, Cross-Loop Cooldown) + Eğitim İçi `3→2` Matris Katlama + Byte-MTP.
-- **v2 ([SPEC_v2.md](SPEC_v2.md)):** Rekürsif **H-Net Dynamic Chunking** (`1-Stage` & `2-Stage`) + Autotuned `triton_causal_ema_scan` + **Plain 2L-FFN + Saf Pre-Norm** *(tek-fazlı eğitim, sıfır katlama hatası)* + **Sadeleştirilmiş Global Core (`1×ShortConv + Dar SWA + Tam-dX MoE`)** + **Byte-Grounded Chunk-Level MTP (`CMTP w=0.20`)** + **Kalıcı Sınırlı N-Aşamalı CUDA Graph + Graf-İçi Örnekleme Streaming Cache (`use_cache=True` varsayılan)** + **4 Fused Triton Attention/Decode Çekirdeği (`QKV+QKNorm+RoPE` BSHD, `HeadGateTranspose`, `ShortConvStep`, `MoEStepSingle`)** + **Opsiyonel Ölçekleme (`GQA`, `QK-Norm`, `rope_theta`, `swa_window`, `GlobalBackbone` derinliği, MoE `bias_lr` cooldown, `--grad-checkpoint`)** + **Saf JAX/TPU v6e Portu (Sıfır-Sync `@jax.jit` prefill, `jax.lax.fori_loop` bucketed decode, BF16 MoE & NVFP4 E2M1 QAD + Baking)** ve çift yönlü kayıpsız `.pt ↔ .npz` checkpoint çevirici.
+- **v2 ([SPEC_v2.md](SPEC_v2.md)):** Rekürsif **H-Net Dynamic Chunking** (`1-Stage` & `2-Stage`) + Autotuned `triton_causal_ema_scan` + **Plain 2L-FFN + Saf Pre-Norm** *(tek-fazlı eğitim, sıfır katlama hatası)* + **Sadeleştirilmiş Global Core (`1×ShortConv + Dar SWA + Tam-dX MoE`)** + **Byte-Grounded Chunk-Level MTP (`CMTP w=0.20`)** + **Kalıcı Sınırlı N-Aşamalı CUDA Graph + Graf-İçi Örnekleme Streaming Cache (`use_cache=True` varsayılan)** + **4 Fused Triton Attention/Decode Çekirdeği (`QKV+QKNorm+RoPE` BSHD, `HeadGateTranspose`, `ShortConvStep`, `MoEStepSingle`)** + **Opsiyonel Ölçekleme (`GQA`, `QK-Norm`, `rope_theta`, `swa_window`, `GlobalBackbone` derinliği, MoE `bias_lr` cooldown, `--grad-checkpoint`)** + **Donanım-Algılamalı Rowwise FP8 Eğitim (`--fp8 auto|on|off|emulate`, `E4M3` Fwd / `E5M2` Bwd)** + **Saf JAX/TPU v6e Portu (Sıfır-Sync `@jax.jit` prefill, `jax.lax.fori_loop` bucketed decode, BF16 MoE & NVFP4 E2M1 QAD + Baking)** ve çift yönlü kayıpsız `.pt ↔ .npz` checkpoint çevirici.
 
 ---
 
@@ -14,15 +14,15 @@ TAI/
 ├── pyproject.toml           # PEP 621 paket tanımı (opsiyonel [torch] / [jax] ekstraları; pip install -e .)
 ├── tai_slm/                 # Doğrudan kopyalanabilir veya kurulabilir bağımsız proto-library paketi
 │   ├── __init__.py          # Birleşik fabrika build_model("v1"|"v2"), TrainConfig, train(), ByteSource & opsiyonel Torch guard
-│   ├── kernels.py           # Triton (Sparse MoE PadSkip & StepSingle, Strided ShortConv & StepInplace, Causal EMA, Plain 2L-FFN, Fused QKV+QKNorm+RoPE BSHD, HeadGateTranspose, CosineBoundary, ChunkedCE, FP4 E2M1, Grouped BF16-SR Muon/AdamW)
+│   ├── kernels.py           # Triton (Sparse MoE PadSkip & StepSingle, Strided ShortConv & StepInplace, Causal EMA, Plain 2L-FFN, Fused QKV+QKNorm+RoPE BSHD, HeadGateTranspose, CosineBoundary, ChunkedCE, FP4 E2M1, Rowwise FP8, Grouped BF16-SR Muon/AdamW)
 │   ├── model.py             # v1.1 (TAISLM) ve ortak bloklar (FoldableFFN, HeadWiseGatedAttention, HierarchicalLoopedMoE)
 │   ├── model_v2.py          # v2 (TAISLMv2: Plain 2L-FFN + Pre-Norm varsayılan, HNetStage, ChunkRouter, CMTP, Kalıcı N-Stage CUDA Graph + In-Graph Sampling)
-│   ├── jax_slm.py           # Sıfır Flax/Optax/Torch bağımlılıklı saf JAX/XLA v1.1 & v2 + JIT Prefill, jax.lax.cond/fori_loop Decode, BF16 MoE & NVFP4 QAD + Baking
+│   ├── jax_slm.py           # Sıfır Flax/Optax/Torch bağımlılıklı saf JAX/XLA v1.1 & v2 + JIT Prefill, jax.lax.cond/fori_loop Decode, Rowwise FP8, BF16 MoE & NVFP4 QAD + Baking
 │   ├── ckpt_convert.py      # Kayıpsız çift yönlü JAX (.npz uint16-BF16 + fp4_qad) <-> PyTorch (.pt strict=True) çevirici
 │   ├── data.py              # Ayrıştırılmış ByteSource (Memmap/Stream/TextFile) & lazy TorchBatchFeeder / JaxBatchFeeder
 │   └── trainer.py           # Birleşik PyTorch/Triton & Saf JAX/XLA eğitim motoru (TrainConfig + train(), --grad-accum)
 ├── scripts/
-│   ├── train_pretrain.py    # Tek birleşik pretraining CLI (--backend auto|torch|jax --model v1|v2 --grad-accum)
+│   ├── train_pretrain.py    # Tek birleşik pretraining CLI (--backend auto|torch|jax --model v1|v2 --grad-accum --fp8)
 │   └── train_fp4_qad.py     # BF16 Öğretmen -> NVFP4 E2M1 (Block=16) Öğrenci KL QAD damıtma (--backend auto|torch|jax)
 ├── tests/
 │   ├── test_data.py         # ByteSource (Memmap/Stream/TextFile), Torch/JAX BatchFeeder ve ayrıştırılmış eğitim testleri
@@ -102,8 +102,9 @@ python3 tests/test_jax_parity.py
 # Pretraining (PyTorch/Triton CUDA Graph — varsayılan veya --backend torch; klasik 3->2 + SandwichNorm için: --fold --post-norm)
 python3 scripts/train_pretrain.py --backend torch --model v2 --seq-len 4096 --batch-size 4 --steps 1200
 
-# Ölçeklenmiş 2-Stage Pretraining (GQA + QK-Norm + Uzun RoPE/SWA + Derin Backbone + Activation Checkpointing)
-python3 scripts/train_pretrain.py --backend auto --model v2 --target-ratios 3.0,4.0 --d-local 256 --d-global 512 --n-heads 8 --n-kv-heads 2 --qk-norm --rope-theta 500000 --swa-window 64 --num-core-layers 2 --num-global-layers 4 --grad-checkpoint --moe-bias-lr 0.005 --moe-bias-cooldown 0.10
+# Ölçeklenmiş 2-Stage Pretraining (GQA + QK-Norm + Uzun RoPE/SWA + Derin Backbone + Activation Checkpointing + Rowwise FP8)
+# Not: `--fp8 auto` SM >= 8.9 & TPU v5e+/v6e'de Rowwise FP8 (E4M3 Fwd / E5M2 Bwd) açar, RTX 3050'de BF16'da kalır; `--fp8 emulate` ile test edilebilir.
+python3 scripts/train_pretrain.py --backend auto --model v2 --target-ratios 3.0,4.0 --d-local 256 --d-global 512 --n-heads 8 --n-kv-heads 2 --qk-norm --rope-theta 500000 --swa-window 64 --num-core-layers 2 --num-global-layers 4 --grad-checkpoint --moe-bias-lr 0.005 --moe-bias-cooldown 0.10 --fp8 auto
 
 # Pretraining (Saf JAX/XLA — TPU v6e / GPU / CPU)
 python3 scripts/train_pretrain.py --backend jax --model v2 --seq-len 4096 --batch-size 16 --steps 1500

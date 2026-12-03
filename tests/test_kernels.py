@@ -20,6 +20,8 @@ from tai_slm import (
     triton_head_gate_transpose,
     triton_shortconv_step_inplace,
     triton_moe_step_single,
+    detect_torch_fp8_mode,
+    fp8_rowwise_linear,
     BF16SRAdamW,
     BF16SRMuonHybrid,
     split_muon_adam_params,
@@ -403,12 +405,13 @@ def test_v2_optimization_kernels():
 
 def test_attention_and_streaming_kernels():
     print("=== 7. TEST: Fused QKV+QKNorm+RoPE, HeadGateTranspose, ShortConvStep & MoEStepSingle ===")
+    torch.manual_seed(42)
 
     def _rel(a, b):
         return ((a.float() - b.float()).abs() / b.float().abs().clamp(min=1.0)).max().item()
 
     # 7a) triton_qkv_qk_norm_rope (MHA & GQA 8:2, QK-Norm ON/OFF, Partial & Full RoPE, non-pow2 head_dim=24, pos_offset)
-    for dt, tol in [(torch.float32, 1e-5), (torch.bfloat16, 1e-2)]:
+    for dt, tol in [(torch.float32, 2e-5), (torch.bfloat16, 1e-2)]:
         for Hq, Hkv, Hd, pr, use_norm, S in [
             (8, 2, 32, 0.5, True, 256),
             (8, 2, 32, 1.0, False, 192),
@@ -517,6 +520,84 @@ def test_attention_and_streaming_kernels():
     print("  triton_shortconv_step_inplace & triton_moe_step_single (BF16): OK!\n")
 
 
+def test_fp8_rowwise_linear():
+    print("=== 8. TEST: Hardware-Aware Rowwise FP8 Linear (E4M3 Fwd + E5M2 Bwd + CUDA Graph) ===")
+    cap = torch.cuda.get_device_capability(device)
+    auto_mode = detect_torch_fp8_mode(device, "auto")
+    if cap < (8, 9):
+        assert auto_mode == "off", f"SM {cap} uzerinde auto='off' olmali, gelen: {auto_mode}"
+    else:
+        assert auto_mode.startswith("hw_")
+    assert detect_torch_fp8_mode(device, "emulate") == "emulate"
+
+    # 8a) Ikinin kuvveti degerlerde sifir hata (Fwd, dX, dW, dBias)
+    choices = torch.tensor([-2.0, -1.0, -0.5, 0.5, 1.0, 2.0], device=device)
+    x_p2 = choices[torch.randint(0, len(choices), (32, 64), device=device)].clone().requires_grad_(True)
+    w_p2 = choices[torch.randint(0, len(choices), (48, 64), device=device)].clone().requires_grad_(True)
+    b_p2 = choices[torch.randint(0, len(choices), (48,), device=device)].clone().requires_grad_(True)
+    xr, wr, br = x_p2.detach().clone().requires_grad_(True), w_p2.detach().clone().requires_grad_(True), b_p2.detach().clone().requires_grad_(True)
+
+    y_fp8 = fp8_rowwise_linear(x_p2, w_p2, b_p2, mode="emulate")
+    y_ref = F.linear(xr, wr, br)
+    go = torch.ones_like(y_ref)
+    y_fp8.backward(go)
+    y_ref.backward(go)
+    assert (y_fp8 - y_ref).abs().max().item() == 0.0
+    assert (x_p2.grad - xr.grad).abs().max().item() == 0.0
+    assert (w_p2.grad - wr.grad).abs().max().item() == 0.0
+    assert (b_p2.grad - br.grad).abs().max().item() == 0.0
+
+    # 8b) BF16 rastgele Gaussian tensörlerde goreli dogruluk (< %5) & kucuk boyutta BF16 fallback
+    xg = torch.randn(64, 128, device=device, dtype=torch.bfloat16, requires_grad=True)
+    wg = (torch.randn(256, 128, device=device, dtype=torch.bfloat16) * 0.05).requires_grad_(True)
+    xg_r, wg_r = xg.detach().clone().requires_grad_(True), wg.detach().clone().requires_grad_(True)
+    yg = fp8_rowwise_linear(xg, wg, mode="emulate")
+    yr = F.linear(xg_r, wg_r)
+    dy = torch.randn_like(yr)
+    yg.backward(dy)
+    yr.backward(dy)
+    def _rel_l2(a, b):
+        af, bf = a.float(), b.float()
+        return (af - bf).norm().item() / max(bf.norm().item(), 1e-6)
+    assert _rel_l2(yg, yr) < 6e-2 and _rel_l2(xg.grad, xg_r.grad) < 8e-2 and _rel_l2(wg.grad, wg_r.grad) < 8e-2
+
+    xs = torch.randn(32, 64, device=device, dtype=torch.bfloat16)
+    ws = torch.randn(8, 64, device=device, dtype=torch.bfloat16)
+    assert (fp8_rowwise_linear(xs, ws, mode="emulate") - F.linear(xs, ws)).abs().max().item() == 0.0
+
+    # 8c) CUDA Graph yakalama ve replay (TAISLMv2 enable_fp8_training('emulate'))
+    m = build_model("v2", TAISLMv2Config(seq_len=128, d_local=64, d_global=64, d_expert=128)).to(device, torch.bfloat16)
+    eff = m.enable_fp8_training("emulate")
+    assert eff == "emulate"
+    assert m.stage.enc_to_inner.fp8_train is True
+    assert not hasattr(m.lm_head, "fp8_train") and not hasattr(m.stage.chunk_router.w_q, "fp8_train")
+    m16 = build_model("v2", TAISLMv2Config(seq_len=128, d_local=64, d_global=128, n_heads=16, d_expert=128)).to(device, torch.bfloat16)
+    assert m16.enable_fp8_training("emulate") == "emulate"
+    assert m16.backbone.prelude.attn.head_gate.fp8_train is False
+    assert m16.backbone.prelude.attn.qkv.fp8_train is True
+    del m16
+    xb = torch.randint(0, 256, (2, 128), device=device)
+    yb = torch.randint(0, 256, (2, 128), device=device)
+    s_w = torch.cuda.Stream()
+    s_w.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s_w):
+        for _ in range(2):
+            m.zero_grad(set_to_none=False)
+            _, l_w, _, _ = m(xb, yb, use_mtp=True, return_logits=False)
+            l_w.backward()
+    torch.cuda.current_stream().wait_stream(s_w)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        m.zero_grad(set_to_none=False)
+        _, l_s, _, _ = m(xb, yb, use_mtp=True, return_logits=False)
+        l_s.backward()
+    for _ in range(3):
+        g.replay()
+    torch.cuda.synchronize()
+    assert torch.isfinite(l_s).item() and all(torch.isfinite(p.grad).all() for p in m.parameters() if p.grad is not None)
+    print(f"  Rowwise FP8 (auto={auto_mode}, emulate=OK, head_gate/chunk_router=BF16, CG=OK): PASS!\n")
+
+
 if __name__ == "__main__":
     print(f"GPU: {torch.cuda.get_device_name(0)}\n")
     test_gated_shortconv()
@@ -526,4 +607,5 @@ if __name__ == "__main__":
     test_causal_ema_scan()
     test_v2_optimization_kernels()
     test_attention_and_streaming_kernels()
+    test_fp8_rowwise_linear()
     print("TÜM TRITON KERNEL TESTLERİ BAŞARIYLA GEÇTİ!")

@@ -12,6 +12,8 @@ from .kernels import (
     triton_head_gate_transpose,
     triton_shortconv_step_inplace,
     triton_moe_step_single,
+    detect_torch_fp8_mode,
+    fp8_rowwise_linear,
 )
 
 
@@ -49,11 +51,13 @@ class RMSNorm(nn.Module):
 
 
 class QADLinear(nn.Linear):
-    """Pretraining'de normal BF16 Linear; FP4 QAD açılınca Triton E2M1 (Block=16) + STE uygular."""
+    """Pretraining'de normal BF16 Linear; FP4 QAD veya Rowwise FP8 destekler."""
     def __init__(self, in_features: int, out_features: int, bias: bool = False):
         super().__init__(in_features, out_features, bias=bias)
         self.fp4_qad = False
         self._cached_fp4_w = None
+        self.fp8_train = False
+        self._fp8_mode = "off"
 
     def train(self, mode: bool = True):
         self._cached_fp4_w = None
@@ -72,6 +76,8 @@ class QADLinear(nn.Linear):
         return triton_fp4_fakequant(self.weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (not self.fp4_qad) and self.fp8_train and self.training and torch.is_grad_enabled():
+            return fp8_rowwise_linear(x, self.weight, self.bias, mode=self._fp8_mode)
         return F.linear(x, self._get_weight(), self.bias)
 
 
@@ -138,6 +144,8 @@ class FoldableFFN(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.folded:
+            if (not self.w1.fp4_qad) and self.w1.fp8_train and self.training and torch.is_grad_enabled():
+                return self.w_down_folded(F.silu(self.w1(x)))
             return triton_plain_2l_ffn(x, self.w1._get_weight(), self.w_down_folded._get_weight())
         h1 = F.silu(self.w1(x))
         z2 = self.w2(h1)
@@ -156,6 +164,8 @@ class FoldableFFN(nn.Module):
         )
         self.w_down_folded.weight.copy_(w_merged)
         self.w_down_folded.fp4_qad = self.w1.fp4_qad
+        self.w_down_folded.fp8_train = self.w1.fp8_train
+        self.w_down_folded._fp8_mode = self.w1._fp8_mode
         self.w2 = None
         self.w3 = None
         self.folded = True
@@ -1035,6 +1045,26 @@ class TAISLM(nn.Module):
             elif isinstance(m, HierarchicalLoopedMoE):
                 m.fp4_qad = enabled
                 m._invalidate_caches()
+
+    def enable_fp8_training(self, mode: str = "auto") -> str:
+        """Donanim-algilamali Rowwise FP8 egitim (E4M3 fwd / E5M2 bwd) modunu acar."""
+        try:
+            dev = next(self.parameters()).device
+        except StopIteration:
+            dev = torch.device("cpu")
+        eff = detect_torch_fp8_mode(dev, mode)
+        active = eff != "off"
+        for name, m in self.named_modules():
+            if isinstance(m, QADLinear):
+                is_sensitive = name.endswith("head_gate")
+                aligned = (
+                    (not is_sensitive)
+                    and m.in_features >= 16 and m.out_features >= 16
+                    and (m.in_features % 16 == 0) and (m.out_features % 16 == 0)
+                )
+                m.fp8_train = active and aligned
+                m._fp8_mode = eff if (active and aligned) else "off"
+        return eff
 
     def update_moe_biases(self):
         self.core.moe.update_load_balance_bias()

@@ -2778,3 +2778,173 @@ def triton_moe_step_single(
     h_exp = torch.nn.functional.silu(torch.bmm(x_exp, W1_sel))
     y_exp = torch.bmm(h_exp, W2_sel).squeeze(1)
     return (y_exp * topk_w.unsqueeze(-1)).sum(dim=0).view(1, 1, D)
+
+
+# =========================================================
+# 11. HARDWARE-AWARE ROWWISE FP8 TRAINING (E4M3 Fwd + E5M2 Bwd)
+# =========================================================
+_TORCH_FP8_CAP_CACHE = {}
+_FP8_E4M3_MAX = 448.0
+_FP8_E5M2_MAX = 57344.0
+
+
+def detect_torch_fp8_mode(device=None, requested: str = "auto") -> str:
+    """Donanim-algilamali PyTorch FP8 modu: SM>=8.9'da donanim FP8 (_scaled_mm), SM<8.9/CPU'da auto='off'."""
+    req = str(requested).lower().strip()
+    if req in ("off", "false", "0", "none"):
+        return "off"
+    has_fp8_dtypes = hasattr(torch, "float8_e4m3fn") and hasattr(torch, "float8_e5m2")
+    if not has_fp8_dtypes:
+        return "off"
+    if req == "emulate":
+        return "emulate"
+    if req not in ("auto", "on", "true", "1"):
+        raise ValueError(f"Gecersiz fp8 modu: {requested!r} ('auto', 'on', 'off', 'emulate' olmali)")
+
+    dev = torch.device(device) if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    key = (dev.type, dev.index)
+    hw_mode = _TORCH_FP8_CAP_CACHE.get(key)
+    if hw_mode is None:
+        hw_mode = "off"
+        if dev.type == "cuda" and torch.cuda.is_available() and hasattr(torch, "_scaled_mm"):
+            try:
+                cap = torch.cuda.get_device_capability(dev)
+            except Exception:
+                cap = (0, 0)
+            if cap >= (8, 9):
+                a4 = torch.zeros((16, 16), device=dev, dtype=torch.float8_e4m3fn)
+                a5 = torch.zeros((16, 16), device=dev, dtype=torch.float8_e5m2)
+                b_col = torch.zeros((16, 16), device=dev, dtype=torch.float8_e4m3fn).t()
+                sr_a = torch.ones((16, 1), device=dev, dtype=torch.float32)
+                sr_b = torch.ones((1, 16), device=dev, dtype=torch.float32)
+                st = torch.ones((1,), device=dev, dtype=torch.float32)
+                try:
+                    torch._scaled_mm(a4, b_col, scale_a=sr_a, scale_b=sr_b, out_dtype=torch.bfloat16, use_fast_accum=False)
+                    torch._scaled_mm(a5, b_col, scale_a=sr_a, scale_b=sr_b, out_dtype=torch.bfloat16, use_fast_accum=False)
+                    hw_mode = "hw_rowwise"
+                except RuntimeError:
+                    try:
+                        torch._scaled_mm(a4, b_col, scale_a=st, scale_b=st, out_dtype=torch.bfloat16, use_fast_accum=False)
+                        torch._scaled_mm(a5, b_col, scale_a=st, scale_b=st, out_dtype=torch.bfloat16, use_fast_accum=False)
+                        hw_mode = "hw_tensorwise"
+                    except RuntimeError:
+                        hw_mode = "off"
+        _TORCH_FP8_CAP_CACHE[key] = hw_mode
+
+    if req == "auto":
+        return hw_mode
+    return hw_mode if hw_mode != "off" else "emulate"
+
+
+def _quantize_fp8_rowwise(t_2d: torch.Tensor, fp8_dtype, fp8_max: float):
+    tf = t_2d.float()
+    scale = (tf.abs().amax(dim=-1, keepdim=True) / fp8_max).clamp(min=1e-12)
+    q = (tf / scale).clamp(-fp8_max, fp8_max).to(fp8_dtype)
+    return q, scale
+
+
+def _quantize_fp8_tensorwise(t_2d: torch.Tensor, fp8_dtype, fp8_max: float):
+    tf = t_2d.float()
+    scale = (tf.abs().amax() / fp8_max).clamp(min=1e-12).reshape(1)
+    q = (tf / scale).clamp(-fp8_max, fp8_max).to(fp8_dtype)
+    return q, scale
+
+
+def _scaled_fp8_mm_2d(
+    a_2d: torch.Tensor,
+    b_rowmajor_2d: torch.Tensor,
+    a_dtype,
+    a_max: float,
+    b_dtype,
+    b_max: float,
+    out_dtype: torch.dtype,
+    mode: str,
+    use_fast_accum: bool = False,
+) -> torch.Tensor:
+    """Computes a_2d @ b_rowmajor_2d.T using FP8 scaling (rowwise E4M3/E5M2)."""
+    if mode == "hw_rowwise":
+        a_q, sa = _quantize_fp8_rowwise(a_2d, a_dtype, a_max)
+        b_q, sb = _quantize_fp8_rowwise(b_rowmajor_2d, b_dtype, b_max)
+        return torch._scaled_mm(
+            a_q, b_q.t(), scale_a=sa, scale_b=sb.t(), out_dtype=out_dtype, use_fast_accum=use_fast_accum
+        )
+    if mode == "hw_tensorwise":
+        a_q, sa = _quantize_fp8_tensorwise(a_2d, a_dtype, a_max)
+        b_q, sb = _quantize_fp8_tensorwise(b_rowmajor_2d, b_dtype, b_max)
+        return torch._scaled_mm(
+            a_q, b_q.t(), scale_a=sa, scale_b=sb, out_dtype=out_dtype, use_fast_accum=use_fast_accum
+        )
+    # "emulate": birebir rowwise E4M3/E5M2 dinamik araligi ve mantissa yuvarlama davranisi
+    a_q, sa = _quantize_fp8_rowwise(a_2d, a_dtype, a_max)
+    b_q, sb = _quantize_fp8_rowwise(b_rowmajor_2d, b_dtype, b_max)
+    return ((a_q.float() * sa) @ (b_q.float() * sb).t()).to(out_dtype)
+
+
+class FP8RowwiseLinearFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, mode: str):
+        x_2d = x.reshape(-1, x.size(-1)).contiguous()
+        w_2d = weight.contiguous()
+        y_2d = _scaled_fp8_mm_2d(
+            x_2d, w_2d,
+            torch.float8_e4m3fn, _FP8_E4M3_MAX,
+            torch.float8_e4m3fn, _FP8_E4M3_MAX,
+            x.dtype, mode, use_fast_accum=False,
+        )
+        if bias is not None:
+            y_2d = y_2d + bias.to(y_2d.dtype)
+        y = y_2d.reshape(*x.shape[:-1], weight.size(0))
+        ctx.save_for_backward(x_2d, w_2d)
+        ctx.x_shape = x.shape
+        ctx.has_bias = bias is not None
+        ctx.mode = mode
+        return y
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x_2d, w_2d = ctx.saved_tensors
+        mode = ctx.mode
+        dy_2d = grad_out.reshape(-1, grad_out.size(-1)).contiguous()
+
+        dx = None
+        if ctx.needs_input_grad[0]:
+            w_t = w_2d.t().contiguous()
+            dx_2d = _scaled_fp8_mm_2d(
+                dy_2d, w_t,
+                torch.float8_e5m2, _FP8_E5M2_MAX,
+                torch.float8_e4m3fn, _FP8_E4M3_MAX,
+                x_2d.dtype, mode, use_fast_accum=False,
+            )
+            dx = dx_2d.reshape(ctx.x_shape)
+
+        dw = None
+        if ctx.needs_input_grad[1]:
+            dy_t = dy_2d.t().contiguous()
+            x_t = x_2d.t().contiguous()
+            dw = _scaled_fp8_mm_2d(
+                dy_t, x_t,
+                torch.float8_e5m2, _FP8_E5M2_MAX,
+                torch.float8_e4m3fn, _FP8_E4M3_MAX,
+                w_2d.dtype, mode, use_fast_accum=False,
+            )
+
+        db = dy_2d.sum(dim=0).to(grad_out.dtype) if (ctx.has_bias and ctx.needs_input_grad[2]) else None
+        return dx, dw, db, None
+
+
+def fp8_rowwise_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor = None,
+    mode: str = "auto",
+) -> torch.Tensor:
+    """Donanim-algilamali Rowwise FP8 Linear: Fwd E4M3 x E4M3, Bwd E5M2 x E4M3."""
+    eff_mode = mode if mode in ("off", "hw_rowwise", "hw_tensorwise", "emulate") else detect_torch_fp8_mode(x.device, mode)
+    if eff_mode == "off":
+        return torch.nn.functional.linear(x, weight, bias)
+    in_f = x.size(-1)
+    m = x.numel() // in_f
+    n = weight.size(0)
+    if m < 16 or in_f < 16 or n < 16 or (m % 16 != 0) or (in_f % 16 != 0) or (n % 16 != 0):
+        return torch.nn.functional.linear(x, weight, bias)
+    return FP8RowwiseLinearFunction.apply(x, weight, bias, eff_mode)

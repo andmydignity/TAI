@@ -36,6 +36,7 @@ Bu tablo **şu an varsayılan olarak açık** olan mimariyi ve A/B testleriyle k
 | `num_core_layers` / `num_global_layers` | `1` / `2` | **Opsiyonel** | `GlobalBackbone` derinlik ölçekleme (`Prelude` + `extra_preludes` + `Core` + `extra_cores` + `extra_postludes` + `Postlude`). |
 | `moe_bias_lr` / `moe_bias_cooldown_frac` | `5e-3` / `0.10` | **Aktif** | Eğitimin son `%10`'unda MoE `bias_lr`'yi lineer `0.0`'a düşürür (`CUDA Graph` güvenli `bias_lr_t` tamponu). |
 | `grad_checkpoint` (`--grad-checkpoint`) | `False` | **Opsiyonel** | Blok-seviyesi aktivasyon kontrol noktası (`LocalConvBlock`, `LoopedCoreBlock`, `GlobalSandwichBlock` — `use_reentrant=False` & `jax.checkpoint`). |
+| `fp8` (`--fp8`) | `"auto"` | **Donanım-Algılamalı** | Rowwise FP8 eğitim (`E4M3` Fwd + `E5M2` Bwd): NVIDIA `SM >= 8.9` (`torch._scaled_mm`) ve TPU `v5e+/v6e` (`jax.lax.dot_general`) üzerinde otomatik aktif; RTX 3050 (`SM 8.6`) ve CPU'da sıfır yükle `BF16` (`"off"`). `"emulate"` ile doğrulama yapılabilir. Hassas katmanlar (`byte_emb`, `lm_head`, `chunk_router`, `head_gate`, `moe.router`, `chunk_mtp_*`, `conv_w`, `RMSNorm`, `CausalEMA`, SDPA) BF16/FP32 kilitli kalır. |
 
 ---
 
@@ -174,6 +175,7 @@ Triton'da birleşik `triton_causal_ema_scan` (adjoint backward ile), JAX'ta $O(\
 | **MoE Router** | Zero-Cat `[W_x, W_s]` ayrımı (`2*D` kopya yok) | Zero-Cat `[W_x, W_s]` ayrımı (`jax_hierarchical_moe` & `_moe_step_single_jax`) |
 | **CE & MTP Kayıpları** | `chunked_linear_cross_entropy` (`return_logits=False`, tam `(B,L,256)` yok) | `chunked_linear_ce_jax` & `chunked_kl_ce_loss_jax` (`jax.lax.scan` + `jax.checkpoint`) |
 | **4-Bit NVFP4 E2M1 QAD** | `triton_fp4_fakequant` (`Block=16`, STE) + eval weight baking (`QADLinear`/`MoE`) | **`jax_fp4_e2m1_fakequant`** (`Block=16`, `custom_vjp` STE) + **`bake_fp4_params_jax`** + **`fp4_qad_train_step_jax`** (`AdamW+SR`) |
+| **Rowwise FP8 Eğitim (`--fp8`)** | `detect_torch_fp8_mode` + `fp8_rowwise_linear` (`torch._scaled_mm`, `E4M3×E4M3` Fwd / `E5M2×E4M3` Bwd, Hopper/Blackwell rowwise, Ada tensorwise fallback, `SM < 8.9` otomatik `off`, CUDA Graph uyumlu) | `detect_jax_fp8_mode` + `fp8_rowwise_linear_jax` (`custom_vjp` + `jax.lax.dot_general` FP32 akümülatör, TPU `v5e+/v6e` & `SM >= 8.9` otomatik aktif, `grad_checkpoint` uyumlu) |
 | **Optimizer** | Multi-tensor pointer-array `BF16SRAdamW` + şekil-gruplu batched `BF16SRMuonHybrid` | Şekil-gruplu toplu `zeropower_via_newtonschulz5_jax` + `adamw_sr_step_jax` + bit-seviyesi SR |
 | **Eğitim Döngüsü** | Tek/Çift CUDA Graph (`--grad-accum` destekli `graph_micro` + `graph_opt`, `bias_lr_t` cooldown) | Tek `@jax.jit` (`--grad-accum` için `jax.lax.scan`, çok-çekirdekli `all_expert_loads` + `bias_lr` cooldown) |
 | **Activation Checkpointing** | Blok-seviyesi doğrudan `torch_ckpt(blk, ...)` (`use_reentrant=False`, lambda closure yok) | Modül-düzeyi `_jax_local_conv_block_ckpt` + `jax.checkpoint` (çift-remat yok) |

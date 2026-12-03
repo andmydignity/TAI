@@ -72,7 +72,8 @@ class TrainConfig:
     moe_bias_cooldown_frac: float = 0.10
     grad_checkpoint: bool = False
     fp8: str = "auto"              # "auto" | "on" | "off" | "emulate"
-    jax_devices: int = 0           # 0 -> otomatik (gcd(batch_size, n_avail)); >0 -> tam N cihaz (DP)
+    jax_devices: int = 0           # 0 -> otomatik (gcd(batch_size, n_avail)); >0 -> tam N cihaz (DP/FSDP)
+    jax_sharding: str = "auto"     # "auto" (>=100M param FSDP, kucuk DP) | "dp" | "fsdp"
     # Checkpointleme (Colab / Drive güvenli) ve canlı loglama
     save_dir: Optional[str] = None
     save_every: int = 0
@@ -859,6 +860,7 @@ def train_jax(
         count_params_jax,
         generate_jax,
         detect_jax_fp8_mode,
+        make_fsdp_sharding_mask,
         _coerce_cfg,
     )
     from .ckpt_convert import save_jax_checkpoint, load_jax_checkpoint
@@ -1007,6 +1009,24 @@ def train_jax(
                 flush=True,
             )
 
+    req_sharding = str(tcfg.jax_sharding).lower().strip()
+    if req_sharding not in ("auto", "dp", "fsdp"):
+        raise ValueError(f"Geçersiz jax_sharding: {tcfg.jax_sharding!r} ('auto', 'dp', 'fsdp' olmalı)")
+
+    params_before = count_params_jax(params)
+    mb_before = _model_bytes_mb(params)
+    params_after = params_before
+    mb_after = mb_before
+    n_muon, n_adam = _walk_count_muon_adam(params)
+
+    if dp_n == 1:
+        sharding_mode = "single"
+    elif req_sharding == "auto":
+        sharding_mode = "fsdp" if params_before >= 100_000_000 else "dp"
+    else:
+        sharding_mode = req_sharding
+    use_fsdp = sharding_mode == "fsdp"
+
     active_devs = devs[:dp_n]
     mesh = None
     rep_sharding = None
@@ -1032,16 +1052,40 @@ def train_jax(
         dp_batch_sharding = NamedSharding(mesh, P("dp", None))
         dp_feeder_sharding = NamedSharding(mesh, P(None, "dp", None)) if grad_accum > 1 else dp_batch_sharding
 
-    if dp_n > 1:
+    def _build_fsdp_layout(cur_p, cur_o):
+        f_mask = make_fsdp_sharding_mask(cur_p, dp_n)
+
+        def _leaf_spec(a):
+            return P("dp", *([None] * (a.ndim - 1))) if (a.ndim >= 2 and a.shape[0] % dp_n == 0) else P()
+
+        p_specs = jax.tree_util.tree_map(_leaf_spec, cur_p)
+        o_specs = jax.tree_util.tree_map(_leaf_spec, cur_o)
+        p_sh = jax.tree_util.tree_map(lambda sp: NamedSharding(mesh, sp), p_specs)
+        o_sh = jax.tree_util.tree_map(lambda sp: NamedSharding(mesh, sp), o_specs)
+        return f_mask, p_specs, o_specs, p_sh, o_sh
+
+    fsdp_mask = None
+    param_specs = None
+    opt_specs = None
+    sharded_pct = 0.0
+    if use_fsdp:
+        fsdp_mask, param_specs, opt_specs, param_shardings, opt_shardings = _build_fsdp_layout(params, opt_state)
+        sh_el = sum(
+            int(a.size) for a, m in zip(jax.tree_util.tree_leaves(params), jax.tree_util.tree_leaves(fsdp_mask)) if m
+        )
+        sharded_pct = (100.0 * sh_el / max(1, params_before))
+        params = jax.tree_util.tree_map(jax.device_put, params, param_shardings)
+        opt_state = jax.tree_util.tree_map(jax.device_put, opt_state, opt_shardings)
+        state = jax.device_put(state, rep_sharding)
+    elif dp_n > 1:
         params, state, opt_state = jax.device_put((params, state, opt_state), rep_sharding)
 
-    params_before = count_params_jax(params)
-    mb_before = _model_bytes_mb(params)
-    params_after = params_before
-    mb_after = mb_before
-    n_muon, n_adam = _walk_count_muon_adam(params)
-
-    dp_hdr = f", DP={dp_n}x shard_map (local B={batch_size // dp_n})" if dp_n > 1 else ""
+    if use_fsdp:
+        dp_hdr = f", DP={dp_n}x FSDP/ZeRO-3 (local B={batch_size // dp_n}, {sharded_pct:.1f}% sharded)"
+    elif dp_n > 1:
+        dp_hdr = f", DP={dp_n}x shard_map (local B={batch_size // dp_n})"
+    else:
+        dp_hdr = ""
     print(f"Backend      : JAX/XLA ({devs[0]}, {devs[0].platform.upper()}, adet={n_avail}{dp_hdr})")
     print(f"Veri Kaynağı : {data_desc}")
     if is_v2:
@@ -1076,12 +1120,12 @@ def train_jax(
     print(f"Optimizer    : JAX BF16SRMuonHybrid (SR=ON) | {jit_phase}{fp8_str}{ga_str}{ckpt_str}{res_str} | Steps: {max_steps}")
     print("-" * 98, flush=True)
 
-    def _compute_local_grads(pr, st, x_in, y_in, al):
+    def _compute_local_grads(pr, st, x_in, y_in, al, fsdp_axis=None, cur_fsdp_mask=None):
         def _micro_loss(p_cur, x_m, y_m):
             _, total_loss, main_loss, aux = apply_jax_model(
                 tcfg.model, p_cur, st, cfg, x_m, targets=y_m, alpha=al,
                 use_mtp=True, return_loop_probs=True, return_logits=(not is_v2),
-                fp8_train=use_fp8,
+                fp8_train=use_fp8, fsdp_axis=fsdp_axis, fsdp_mask=cur_fsdp_mask,
             )
             return total_loss, (main_loss, aux)
 
@@ -1119,94 +1163,181 @@ def train_jax(
         aux["all_expert_loads"] = all_loads_sum * inv_ga
         return grads, main_loss, aux
 
-    @jax.jit(donate_argnums=(0, 1, 2))
-    def jit_train_step(p, s, o, xb, yb, alpha, lr_scale, bias_lr, step_key):
-        if dp_n > 1:
-            def _dp_grad(pl, sl, xbl, ybl, al):
-                g_loc, ml_loc, aux_loc = _compute_local_grads(pl, sl, xbl, ybl, al)
-                return (
-                    jax.lax.pmean(g_loc, "dp"),
-                    jax.lax.pmean(ml_loc, "dp"),
-                    jax.tree_util.tree_map(lambda a: jax.lax.pmean(a, "dp"), aux_loc),
-                )
-
+    def _build_step_fns(cur_fmask, cur_pspecs, cur_ospecs):
+        if use_fsdp:
             in_xy_spec = P(None, "dp", None) if grad_accum > 1 else P("dp", None)
-            grads, main_loss, aux = _shard_map(
-                _dp_grad,
-                mesh=mesh,
-                in_specs=(P(), P(), in_xy_spec, in_xy_spec, P()),
-                out_specs=(P(), P(), P()),
-                **_smap_kw,
-            )(p, s, xb, yb, alpha)
+
+            @jax.jit(donate_argnums=(0, 1, 2))
+            def _jit_train(p, s, o, xb, yb, alpha, lr_scale, bias_lr, step_key):
+                def _fsdp_step(pl, sl, ol, xbl, ybl, al, lrs, blr, sk):
+                    g_loc, ml_loc, aux_loc = _compute_local_grads(
+                        pl, sl, xbl, ybl, al, fsdp_axis="dp", cur_fsdp_mask=cur_fmask
+                    )
+                    inv_dp = jnp.asarray(1.0 / float(dp_n), dtype=jnp.float32)
+                    g_mean = jax.tree_util.tree_map(
+                        lambda g, sh: (g.astype(jnp.float32) * inv_dp).astype(g.dtype) if sh else jax.lax.pmean(g, "dp"),
+                        g_loc,
+                        cur_fmask,
+                    )
+                    ml_mean = jax.lax.pmean(ml_loc, "dp")
+                    aux_mean = jax.tree_util.tree_map(lambda a: jax.lax.pmean(a, "dp"), aux_loc)
+                    new_p, new_o = muon_hybrid_step(
+                        pl, g_mean, ol, lr_scale=lrs, key=sk,
+                        lr=tcfg.muon_lr, momentum=0.95, adam_lr=tcfg.max_lr, adam_betas=(0.9, 0.95),
+                        weight_decay=tcfg.weight_decay, use_sr=True, grad_clip=1.0,
+                        fsdp_axis="dp", fsdp_mask=cur_fmask, dp_n=dp_n,
+                    )
+                    new_s = update_moe_biases_jax(
+                        tcfg.model,
+                        sl,
+                        aux_mean["avg_expert_load"],
+                        cfg,
+                        bias_lr=blr,
+                        all_loads=aux_mean.get("all_expert_loads"),
+                    )
+                    return new_p, new_s, new_o, ml_mean, aux_mean
+
+                return _shard_map(
+                    _fsdp_step,
+                    mesh=mesh,
+                    in_specs=(cur_pspecs, P(), cur_ospecs, in_xy_spec, in_xy_spec, P(), P(), P(), P()),
+                    out_specs=(cur_pspecs, P(), cur_ospecs, P(), P()),
+                    **_smap_kw,
+                )(p, s, o, xb, yb, alpha, lr_scale, bias_lr, step_key)
+
+            @jax.jit
+            def _jit_eval(p, s, xb, yb, alpha):
+                def _fsdp_eval(pl, sl, xbl, ybl, al):
+                    _, _, ml_loc, aux_loc = apply_jax_model(
+                        tcfg.model, pl, sl, cfg, xbl, targets=ybl, alpha=al,
+                        use_mtp=False, return_loop_probs=True, return_logits=(not is_v2),
+                        fsdp_axis="dp", fsdp_mask=cur_fmask,
+                    )
+                    return (
+                        jax.lax.pmean(ml_loc, "dp"),
+                        jax.tree_util.tree_map(lambda a: jax.lax.pmean(a, "dp"), aux_loc["loop_probs"]),
+                    )
+
+                return _shard_map(
+                    _fsdp_eval,
+                    mesh=mesh,
+                    in_specs=(cur_pspecs, P(), P("dp", None), P("dp", None), P()),
+                    out_specs=(P(), P()),
+                    **_smap_kw,
+                )(p, s, xb, yb, alpha)
+
+            @jax.jit
+            def _jit_logits(p, s, xb, alpha):
+                def _fsdp_logits(pl, sl, xbl, al):
+                    logits, _, _, _ = apply_jax_model(
+                        tcfg.model, pl, sl, cfg, xbl, targets=None, alpha=al,
+                        use_mtp=False, return_loop_probs=False,
+                        fsdp_axis="dp", fsdp_mask=cur_fmask,
+                    )
+                    return logits
+
+                return _shard_map(
+                    _fsdp_logits,
+                    mesh=mesh,
+                    in_specs=(cur_pspecs, P(), P("dp", None), P()),
+                    out_specs=P("dp", None, None),
+                    **_smap_kw,
+                )(p, s, xb, alpha)
+
+            return _jit_train, _jit_eval, _jit_logits
+
+        @jax.jit(donate_argnums=(0, 1, 2))
+        def _jit_train(p, s, o, xb, yb, alpha, lr_scale, bias_lr, step_key):
+            if dp_n > 1:
+                def _dp_grad(pl, sl, xbl, ybl, al):
+                    g_loc, ml_loc, aux_loc = _compute_local_grads(pl, sl, xbl, ybl, al)
+                    return (
+                        jax.lax.pmean(g_loc, "dp"),
+                        jax.lax.pmean(ml_loc, "dp"),
+                        jax.tree_util.tree_map(lambda a: jax.lax.pmean(a, "dp"), aux_loc),
+                    )
+
+                in_xy_spec = P(None, "dp", None) if grad_accum > 1 else P("dp", None)
+                grads, main_loss, aux = _shard_map(
+                    _dp_grad,
+                    mesh=mesh,
+                    in_specs=(P(), P(), in_xy_spec, in_xy_spec, P()),
+                    out_specs=(P(), P(), P()),
+                    **_smap_kw,
+                )(p, s, xb, yb, alpha)
+            else:
+                grads, main_loss, aux = _compute_local_grads(p, s, xb, yb, alpha)
+
+            new_p, new_o = muon_hybrid_step(
+                p, grads, o, lr_scale=lr_scale, key=step_key,
+                lr=tcfg.muon_lr, momentum=0.95, adam_lr=tcfg.max_lr, adam_betas=(0.9, 0.95),
+                weight_decay=tcfg.weight_decay, use_sr=True, grad_clip=1.0,
+            )
+            new_s = update_moe_biases_jax(
+                tcfg.model,
+                s,
+                aux["avg_expert_load"],
+                cfg,
+                bias_lr=bias_lr,
+                all_loads=aux.get("all_expert_loads"),
+            )
+            return new_p, new_s, new_o, main_loss, aux
+
+        if dp_n > 1:
+            @jax.jit
+            def _jit_eval(p, s, xb, yb, alpha):
+                def _dp_eval(pl, sl, xbl, ybl, al):
+                    _, _, ml_loc, aux_loc = apply_jax_model(
+                        tcfg.model, pl, sl, cfg, xbl, targets=ybl, alpha=al,
+                        use_mtp=False, return_loop_probs=True, return_logits=(not is_v2),
+                    )
+                    return (
+                        jax.lax.pmean(ml_loc, "dp"),
+                        jax.tree_util.tree_map(lambda a: jax.lax.pmean(a, "dp"), aux_loc["loop_probs"]),
+                    )
+
+                return _shard_map(
+                    _dp_eval,
+                    mesh=mesh,
+                    in_specs=(P(), P(), P("dp", None), P("dp", None), P()),
+                    out_specs=(P(), P()),
+                    **_smap_kw,
+                )(p, s, xb, yb, alpha)
+
+            @jax.jit
+            def _jit_logits(p, s, xb, alpha):
+                def _dp_logits(pl, sl, xbl, al):
+                    logits, _, _, _ = apply_jax_model(
+                        tcfg.model, pl, sl, cfg, xbl, targets=None, alpha=al, use_mtp=False, return_loop_probs=False
+                    )
+                    return logits
+
+                return _shard_map(
+                    _dp_logits,
+                    mesh=mesh,
+                    in_specs=(P(), P(), P("dp", None), P()),
+                    out_specs=P("dp", None, None),
+                    **_smap_kw,
+                )(p, s, xb, alpha)
         else:
-            grads, main_loss, aux = _compute_local_grads(p, s, xb, yb, alpha)
-
-        new_p, new_o = muon_hybrid_step(
-            p, grads, o, lr_scale=lr_scale, key=step_key,
-            lr=tcfg.muon_lr, momentum=0.95, adam_lr=tcfg.max_lr, adam_betas=(0.9, 0.95),
-            weight_decay=tcfg.weight_decay, use_sr=True, grad_clip=1.0,
-        )
-        new_s = update_moe_biases_jax(
-            tcfg.model,
-            s,
-            aux["avg_expert_load"],
-            cfg,
-            bias_lr=bias_lr,
-            all_loads=aux.get("all_expert_loads"),
-        )
-        return new_p, new_s, new_o, main_loss, aux
-
-    if dp_n > 1:
-        @jax.jit
-        def jit_eval_step(p, s, xb, yb, alpha):
-            def _dp_eval(pl, sl, xbl, ybl, al):
-                _, _, ml_loc, aux_loc = apply_jax_model(
-                    tcfg.model, pl, sl, cfg, xbl, targets=ybl, alpha=al,
+            @jax.jit
+            def _jit_eval(p, s, xb, yb, alpha):
+                _, _, main_loss, aux = apply_jax_model(
+                    tcfg.model, p, s, cfg, xb, targets=yb, alpha=alpha,
                     use_mtp=False, return_loop_probs=True, return_logits=(not is_v2),
                 )
-                return (
-                    jax.lax.pmean(ml_loc, "dp"),
-                    jax.tree_util.tree_map(lambda a: jax.lax.pmean(a, "dp"), aux_loc["loop_probs"]),
-                )
+                return main_loss, aux["loop_probs"]
 
-            return _shard_map(
-                _dp_eval,
-                mesh=mesh,
-                in_specs=(P(), P(), P("dp", None), P("dp", None), P()),
-                out_specs=(P(), P()),
-                **_smap_kw,
-            )(p, s, xb, yb, alpha)
-
-        @jax.jit
-        def jit_logits(p, s, xb, alpha):
-            def _dp_logits(pl, sl, xbl, al):
+            @jax.jit
+            def _jit_logits(p, s, xb, alpha):
                 logits, _, _, _ = apply_jax_model(
-                    tcfg.model, pl, sl, cfg, xbl, targets=None, alpha=al, use_mtp=False, return_loop_probs=False
+                    tcfg.model, p, s, cfg, xb, targets=None, alpha=alpha, use_mtp=False, return_loop_probs=False
                 )
                 return logits
 
-            return _shard_map(
-                _dp_logits,
-                mesh=mesh,
-                in_specs=(P(), P(), P("dp", None), P()),
-                out_specs=P("dp", None, None),
-                **_smap_kw,
-            )(p, s, xb, alpha)
-    else:
-        @jax.jit
-        def jit_eval_step(p, s, xb, yb, alpha):
-            _, _, main_loss, aux = apply_jax_model(
-                tcfg.model, p, s, cfg, xb, targets=yb, alpha=alpha,
-                use_mtp=False, return_loop_probs=True, return_logits=(not is_v2),
-            )
-            return main_loss, aux["loop_probs"]
+        return _jit_train, _jit_eval, _jit_logits
 
-        @jax.jit
-        def jit_logits(p, s, xb, alpha):
-            logits, _, _, _ = apply_jax_model(
-                tcfg.model, p, s, cfg, xb, targets=None, alpha=alpha, use_mtp=False, return_loop_probs=False
-            )
-            return logits
+    jit_train_step, jit_eval_step, jit_logits = _build_step_fns(fsdp_mask, param_specs, opt_specs)
 
     def evaluate(p, s, cur_alpha: float, eval_iters: int):
         losses, ldiffs = [], []
@@ -1289,7 +1420,12 @@ def train_jax(
                         zero_a = jax.device_put(zero_a, rep_sharding)
                     log_before = jit_logits(params, state, x_chk, zero_a)
                     params, opt_state = fold_params_and_opt(params, opt_state)
-                    if dp_n > 1:
+                    if use_fsdp:
+                        fsdp_mask, param_specs, opt_specs, param_shardings, opt_shardings = _build_fsdp_layout(params, opt_state)
+                        params = jax.tree_util.tree_map(jax.device_put, params, param_shardings)
+                        opt_state = jax.tree_util.tree_map(jax.device_put, opt_state, opt_shardings)
+                        jit_train_step, jit_eval_step, jit_logits = _build_step_fns(fsdp_mask, param_specs, opt_specs)
+                    elif dp_n > 1:
                         params, opt_state = jax.device_put((params, opt_state), rep_sharding)
                     log_after = jit_logits(params, state, x_chk, zero_a)
                     fold_err = float(
@@ -1409,7 +1545,12 @@ def train_jax(
 
     if start_step < max_steps and not is_folded:
         params, opt_state = fold_params_and_opt(params, opt_state)
-        if dp_n > 1:
+        if use_fsdp:
+            fsdp_mask, param_specs, opt_specs, param_shardings, opt_shardings = _build_fsdp_layout(params, opt_state)
+            params = jax.tree_util.tree_map(jax.device_put, params, param_shardings)
+            opt_state = jax.tree_util.tree_map(jax.device_put, opt_state, opt_shardings)
+            jit_train_step, jit_eval_step, jit_logits = _build_step_fns(fsdp_mask, param_specs, opt_specs)
+        elif dp_n > 1:
             params, opt_state = jax.device_put((params, opt_state), rep_sharding)
         is_folded = True
         params_after = count_params_jax(params)
@@ -1457,7 +1598,15 @@ def train_jax(
         print(f"\n=== ÜRETİLEN METİN (TAI-SLM {tcfg.model} JAX — {params_after/1e6:.2f}M Katlanmış) ===")
         print(bytes(np.asarray(jax.device_get(out_idx[0]), dtype=np.uint8).tolist()).decode("utf-8", errors="replace"))
 
-    return {"val_loss": val_loss, "val_bpb": val_bpb, "val_ppl": val_ppl, "bps": steady_bps, "ckpt": ckpt_path, "dp_devices": dp_n}
+    return {
+        "val_loss": val_loss,
+        "val_bpb": val_bpb,
+        "val_ppl": val_ppl,
+        "bps": steady_bps,
+        "ckpt": ckpt_path,
+        "dp_devices": dp_n,
+        "sharding": sharding_mode,
+    }
 
 
 def train(

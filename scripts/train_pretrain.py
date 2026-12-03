@@ -77,6 +77,8 @@ def parse_args():
                    help="Donanım-algılamalı Rowwise FP8 eğitim (auto: SM>=8.9 & TPU v6e+'da aktif; TPU v5e ve RTX 3050'de BF16)")
     p.add_argument("--jax-devices", type=int, default=0,
                    help="JAX çoklu-cihaz Data Parallel (shard_map) cihaz sayısı (0=otomatik uyumlu cihazlar, 1=tek cihaz)")
+    p.add_argument("--jax-sharding", choices=["auto", "dp", "fsdp"], default="auto",
+                   help="JAX çoklu-cihaz paralellik modu (auto: >=100M param FSDP/ZeRO-3, küçük DP; dp: kopyalanmış; fsdp: blok-bazlı ZeRO-3 + sharded Muon)")
     # Colab / Drive Checkpoint & Loglama
     p.add_argument("--save-dir", type=str, default=None, help="Ara/son checkpoint ve metrics.jsonl klasörü (ör. Google Drive yolu)")
     p.add_argument("--save-every", type=int, default=0, help="Her N adımda optimizer+momentum dahil tam checkpoint al (0=kapalı)")
@@ -125,6 +127,7 @@ def parse_args():
         grad_checkpoint=a.grad_checkpoint,
         fp8=a.fp8,
         jax_devices=a.jax_devices,
+        jax_sharding=a.jax_sharding,
         save_dir=a.save_dir,
         save_every=a.save_every,
         keep_last=a.keep_last,

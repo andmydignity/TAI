@@ -111,8 +111,11 @@ python3 scripts/train_pretrain.py --backend auto --model v2 --target-ratios 3.0,
 # Pretraining (Saf JAX/XLA — TPU v6e / GPU / CPU)
 python3 scripts/train_pretrain.py --backend jax --model v2 --seq-len 4096 --batch-size 16 --steps 1500
 
-# Kaggle TPU v5e-8 (8 Çekirdek Otomatik shard_map DP + Saf BF16 + Resume + Canlı MoE Loglama; --batch-size 8'in katı olmalı)
+# Kaggle TPU v5e-8 (8 Çekirdek Otomatik shard_map DP/FSDP + Saf BF16 + Resume + Canlı MoE Loglama; --batch-size 8'in katı olmalı)
 python3 scripts/train_pretrain.py --backend jax --model v2 --seq-len 4096 --batch-size 16 --steps 10000 --fp8 auto --save-dir /kaggle/working/tai_slm_ckpt --save-every 500 --keep-last 3 --log-every 100 --resume auto
+
+# Kaggle TPU v5e-8 Büyük Ölçek FSDP/ZeRO-3 (2-Stage H-Net + Blok-Bazlı FSDP + Sharded MoE Muon + GradCkpt; 128 GiB HBM havuzu)
+python3 scripts/train_pretrain.py --backend jax --model v2 --jax-sharding fsdp --grad-checkpoint --target-ratios 3.0,4.0 --seq-len 4096 --batch-size 16 --grad-accum 4 --fp8 auto --save-dir /kaggle/working/tai_slm_fsdp --save-every 500 --resume auto
 
 # Colab / Google Drive Kesintiye Dayanıklı Eğitim (Optimizer momentum + adım + veri imleci + canlı MoE dağılımı + metrics.jsonl)
 python3 scripts/train_pretrain.py --backend auto --model v2 --seq-len 4096 --batch-size 8 --steps 10000 --save-dir /content/drive/MyDrive/tai_slm_ckpt --save-every 500 --keep-last 3 --log-every 100 --resume auto

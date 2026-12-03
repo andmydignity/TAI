@@ -979,8 +979,47 @@ def chunked_linear_ce_jax(
     return total_nll / jnp.maximum(total_cnt, 1.0)
 
 
-def _compute_losses_and_mtp(dec_norm, logits, params, targets, base_extra_loss, use_mtp: bool, fp8_train: bool = False):
-    lm_w = params["lm_head"]["weight"]
+def make_fsdp_sharding_mask(params: dict, dp_n: int) -> dict:
+    """FSDP/ZeRO-3 icin her parametre yapraginin axis-0 sharded (True) veya replicated (False) bilgisini uretir."""
+    n = max(1, int(dp_n))
+    return jax.tree_util.tree_map(
+        lambda a: bool(n > 1 and a.ndim >= 2 and (a.shape[0] % n == 0)),
+        params,
+    )
+
+
+def _fsdp_gather_leaf(arr: jnp.ndarray, is_sharded: bool, fsdp_axis: str = None) -> jnp.ndarray:
+    if fsdp_axis is None or not is_sharded:
+        return arr
+    return jax.lax.all_gather(arr, fsdp_axis, axis=0, tiled=True)
+
+
+def _fsdp_gather_tree(tree, mask, fsdp_axis: str = None):
+    if fsdp_axis is None or mask is None:
+        return tree
+    return jax.tree_util.tree_map(
+        lambda a, m: jax.lax.all_gather(a, fsdp_axis, axis=0, tiled=True) if m else a,
+        tree,
+        mask,
+    )
+
+
+def _compute_losses_and_mtp(
+    dec_norm,
+    logits,
+    params,
+    targets,
+    base_extra_loss,
+    use_mtp: bool,
+    fp8_train: bool = False,
+    fsdp_axis: str = None,
+    fsdp_mask: dict = None,
+):
+    lm_w = _fsdp_gather_leaf(
+        params["lm_head"]["weight"],
+        fsdp_mask["lm_head"]["weight"] if fsdp_mask is not None else False,
+        fsdp_axis,
+    )
     if logits is not None:
         main_loss = _cross_entropy_loss(logits, targets)
     else:
@@ -991,7 +1030,12 @@ def _compute_losses_and_mtp(dec_norm, logits, params, targets, base_extra_loss, 
         mtp_h = dec_norm
         for k_idx in range(n_mtp):
             shift = k_idx + 1
-            proj_w = params["mtp_projs"][str(k_idx)]["0"]["weight"]
+            ks = str(k_idx)
+            proj_w = _fsdp_gather_leaf(
+                params["mtp_projs"][ks]["0"]["weight"],
+                fsdp_mask["mtp_projs"][ks]["0"]["weight"] if fsdp_mask is not None else False,
+                fsdp_axis,
+            )
             mtp_h = mtp_h + jax.nn.silu(_linear_q(mtp_h, proj_w, fp8_train))
             mtp_l = chunked_linear_ce_jax(mtp_h[:, :-shift, :], lm_w, targets[:, shift:], chunk_size=1024)
             loss = loss + (0.25 / float(n_mtp)) * mtp_l
@@ -1015,6 +1059,8 @@ def _apply_global_backbone(
     rope_theta: float = 10000.0,
     grad_checkpoint: bool = False,
     fp8_train: bool = False,
+    fsdp_axis: str = None,
+    fsdp_mask: dict = None,
 ):
     d_global = bp["global_out_norm"]["weight"].shape[0]
     g_rope = build_rope_cache(z.shape[1], d_global // n_heads, base=rope_theta)
@@ -1037,16 +1083,28 @@ def _apply_global_backbone(
         cores_s = [backbone_or_moe_state]
 
     use_ffn_remat = not grad_checkpoint
+    pre_m = fsdp_mask["prelude"] if (fsdp_axis is not None and fsdp_mask is not None) else None
+    core_m = fsdp_mask["core"] if (fsdp_axis is not None and fsdp_mask is not None) else None
+    post_m = fsdp_mask["postlude"] if (fsdp_axis is not None and fsdp_mask is not None) else None
 
-    def _sandwich_fn(x_, p_, a_, rc_):
+    def _pre_fn(x_, p_, a_, rc_):
+        p_full = _fsdp_gather_tree(p_, pre_m, fsdp_axis)
         return jax_global_sandwich_block(
-            x_, p_, n_heads, a_, rope_cache=rc_, n_kv_heads=n_kv_heads, rope_theta=rope_theta,
+            x_, p_full, n_heads, a_, rope_cache=rc_, n_kv_heads=n_kv_heads, rope_theta=rope_theta,
+            use_ffn_remat=use_ffn_remat, fp8_train=fp8_train,
+        )
+
+    def _post_fn(x_, p_, a_, rc_):
+        p_full = _fsdp_gather_tree(p_, post_m, fsdp_axis)
+        return jax_global_sandwich_block(
+            x_, p_full, n_heads, a_, rope_cache=rc_, n_kv_heads=n_kv_heads, rope_theta=rope_theta,
             use_ffn_remat=use_ffn_remat, fp8_train=fp8_train,
         )
 
     def _core_fn(x_, se_, p_, s_, a_, ps_, pp_, vm_, rc_):
+        p_full = _fsdp_gather_tree(p_, core_m, fsdp_axis)
         return jax_looped_core_block(
-            x_, se_, p_, s_, a_, n_heads, num_experts, top_k, swa_window,
+            x_, se_, p_full, s_, a_, n_heads, num_experts, top_k, swa_window,
             prev_state=ps_, prev_probs=pp_, valid_mask=vm_,
             detach_moe_input=detach_moe_input, swa_rope_cache=rc_,
             n_kv_heads=n_kv_heads, rope_theta=rope_theta, use_ffn_remat=use_ffn_remat,
@@ -1054,20 +1112,26 @@ def _apply_global_backbone(
         )
 
     if grad_checkpoint:
-        _sandwich_fn = jax.checkpoint(_sandwich_fn)
+        _pre_fn = jax.checkpoint(_pre_fn)
+        _post_fn = jax.checkpoint(_post_fn)
         _core_fn = jax.checkpoint(_core_fn)
 
     g = z
     for p_blk in preludes:
-        g = _sandwich_fn(g, p_blk, alpha, g_rope)
+        g = _pre_fn(g, p_blk, alpha, g_rope)
 
     n_cores = len(cores_p)
     prev_states = [None] * n_cores
     prev_probs_list = [None] * n_cores
     per_core_loads = [[] for _ in range(n_cores)]
     loop_probs = []
+    step_emb_w = _fsdp_gather_leaf(
+        bp["step_emb"]["weight"],
+        fsdp_mask["step_emb"]["weight"] if (fsdp_axis is not None and fsdp_mask is not None) else False,
+        fsdp_axis,
+    )
     for t in range(num_loops):
-        s_emb = bp["step_emb"]["weight"][t][None, None, :]
+        s_emb = step_emb_w[t][None, None, :]
         for c_idx in range(n_cores):
             g_in = g
             g, cur_probs, pass_load = _core_fn(
@@ -1085,7 +1149,7 @@ def _apply_global_backbone(
                     loop_probs.append(jnp.mean(cur_probs, axis=(0, 1)))
 
     for p_blk in postludes:
-        g = _sandwich_fn(g, p_blk, alpha, g_rope)
+        g = _post_fn(g, p_blk, alpha, g_rope)
     g = rms_norm(g, bp["global_out_norm"]["weight"])
     avg_loads = jnp.stack([jnp.mean(jnp.stack(ls, axis=0), axis=0) for ls in per_core_loads], axis=0)
     return g, avg_loads, loop_probs
@@ -1101,25 +1165,34 @@ def apply_v1(
     use_mtp: bool = True,
     return_loop_probs: bool = False,
     fp8_train: bool = False,
+    fsdp_axis: str = None,
+    fsdp_mask: dict = None,
 ):
     B, S = idx.shape
     P = S // cfg.patch_size
     alpha_arr = jnp.asarray(alpha, dtype=jnp.float32)
+    fm = fsdp_mask if fsdp_axis is not None else None
 
     loc_rope = build_rope_cache(S, cfg.d_local // cfg.n_heads)
-    h = params["byte_emb"]["weight"][idx]
+    emb_w = _fsdp_gather_leaf(params["byte_emb"]["weight"], fm["byte_emb"]["weight"] if fm else False, fsdp_axis)
+    h = emb_w[idx]
     for i in range(len(params["enc_blocks"])):
+        ks = str(i)
+        blk_p = _fsdp_gather_tree(params["enc_blocks"][ks], fm["enc_blocks"][ks] if fm else None, fsdp_axis)
         h = jax_local_byte_block(
-            h, params["enc_blocks"][str(i)], cfg.n_heads, swa_window=64, alpha=alpha_arr, rope_cache=loc_rope,
+            h, blk_p, cfg.n_heads, swa_window=64, alpha=alpha_arr, rope_cache=loc_rope,
             fp8_train=fp8_train,
         )
 
     h_p = h.reshape(B, P, cfg.patch_size, cfg.d_local)
-    h_p_pos = h_p + params["patch_in_pos"]["weight"].reshape(1, 1, cfg.patch_size, cfg.d_local)
-    w = jax.nn.softmax(_linear(h_p_pos, params["patch_pool_attn"]["weight"]).astype(jnp.float32), axis=2).astype(h.dtype)
+    pip_w = _fsdp_gather_leaf(params["patch_in_pos"]["weight"], fm["patch_in_pos"]["weight"] if fm else False, fsdp_axis)
+    h_p_pos = h_p + pip_w.reshape(1, 1, cfg.patch_size, cfg.d_local)
+    ppa_w = _fsdp_gather_leaf(params["patch_pool_attn"]["weight"], fm["patch_pool_attn"]["weight"] if fm else False, fsdp_axis)
+    w = jax.nn.softmax(_linear(h_p_pos, ppa_w).astype(jnp.float32), axis=2).astype(h.dtype)
     pooled = jnp.sum(h_p_pos * w, axis=2)
     last_b = h_p[:, :, -1, :]
-    g = _linear_q(jnp.concatenate([pooled, last_b], axis=-1), params["enc_to_global"]["weight"], fp8_train)
+    e2g_w = _fsdp_gather_leaf(params["enc_to_global"]["weight"], fm["enc_to_global"]["weight"] if fm else False, fsdp_axis)
+    g = _linear_q(jnp.concatenate([pooled, last_b], axis=-1), e2g_w, fp8_train)
 
     moe_state = state["core"]["moe"]
     g, avg_loads, loop_probs = _apply_global_backbone(
@@ -1127,30 +1200,37 @@ def apply_v1(
         alpha=alpha_arr, n_heads=cfg.n_heads, num_experts=cfg.num_experts,
         top_k=cfg.top_k, num_loops=cfg.num_loops, swa_window=min(32, P),
         valid_mask=None, return_loop_probs=return_loop_probs, fp8_train=fp8_train,
+        fsdp_axis=fsdp_axis, fsdp_mask=fm,
     )
     avg_load = avg_loads[0]
 
     bos = jnp.broadcast_to(params["bos_patch"], (B, 1, cfg.d_global))
     shifted_g = jnp.concatenate([bos, g[:, :-1, :]], axis=1)
-    g_loc = _linear_q(shifted_g, params["global_to_local"]["weight"], fp8_train)
-    g_exp = (g_loc[:, :, None, :] + params["dec_in_patch_pos"]["weight"].reshape(1, 1, cfg.patch_size, cfg.d_local)).reshape(
+    g2l_w = _fsdp_gather_leaf(params["global_to_local"]["weight"], fm["global_to_local"]["weight"] if fm else False, fsdp_axis)
+    g_loc = _linear_q(shifted_g, g2l_w, fp8_train)
+    dipp_w = _fsdp_gather_leaf(params["dec_in_patch_pos"]["weight"], fm["dec_in_patch_pos"]["weight"] if fm else False, fsdp_axis)
+    g_exp = (g_loc[:, :, None, :] + dipp_w.reshape(1, 1, cfg.patch_size, cfg.d_local)).reshape(
         B, S, cfg.d_local
     )
 
     dec_h = h + g_exp
     for i in range(len(params["dec_blocks"])):
+        ks = str(i)
+        blk_p = _fsdp_gather_tree(params["dec_blocks"][ks], fm["dec_blocks"][ks] if fm else None, fsdp_axis)
         dec_h = jax_local_byte_block(
-            dec_h, params["dec_blocks"][str(i)], cfg.n_heads, swa_window=64, alpha=alpha_arr, rope_cache=loc_rope,
+            dec_h, blk_p, cfg.n_heads, swa_window=64, alpha=alpha_arr, rope_cache=loc_rope,
             fp8_train=fp8_train,
         )
     dec_norm = rms_norm(dec_h, params["out_norm"]["weight"])
-    logits = _linear(dec_norm, params["lm_head"]["weight"])
+    lm_w = _fsdp_gather_leaf(params["lm_head"]["weight"], fm["lm_head"]["weight"] if fm else False, fsdp_axis)
+    logits = _linear(dec_norm, lm_w)
 
     loss = None
     main_loss = None
     if targets is not None:
         loss, main_loss = _compute_losses_and_mtp(
-            dec_norm, logits, params, targets, jnp.asarray(0.0, dtype=jnp.float32), use_mtp, fp8_train=fp8_train
+            dec_norm, logits, params, targets, jnp.asarray(0.0, dtype=jnp.float32), use_mtp, fp8_train=fp8_train,
+            fsdp_axis=fsdp_axis, fsdp_mask=fm,
         )
 
     aux = {
@@ -1173,21 +1253,37 @@ def _apply_hnet_stage(
     return_loop_probs: bool = False,
     return_chunk_info: bool = False,
     fp8_train: bool = False,
+    fsdp_axis: str = None,
+    fsdp_mask: dict = None,
 ):
     B, L, _ = x.shape
     num_stages = len(cfg.target_ratios)
     target_ratio = cfg.target_ratios[stage_idx]
     m_cap = compute_m_cap(max_in_len, target_ratio, cap_factor=cfg.cap_factor, align=64)
     local_blk_ckpt = _jax_local_conv_block_ckpt_fp8 if fp8_train else _jax_local_conv_block_ckpt
+    sm = fsdp_mask if fsdp_axis is not None else None
 
     h = x
     for i in range(len(sp["enc_blocks"])):
-        blk_p = sp["enc_blocks"][str(i)]
-        h = local_blk_ckpt(h, blk_p, alpha) if cfg.grad_checkpoint else jax_local_conv_block(h, blk_p, alpha, fp8_train=fp8_train)
+        ks = str(i)
+        blk_p = sp["enc_blocks"][ks]
+        if sm is not None:
+            blk_m = sm["enc_blocks"][ks]
+            if cfg.grad_checkpoint:
+                h = jax.checkpoint(
+                    lambda x_, bp_, a_, _bm=blk_m: jax_local_conv_block(
+                        x_, _fsdp_gather_tree(bp_, _bm, fsdp_axis), a_, use_ffn_remat=False, fp8_train=fp8_train
+                    )
+                )(h, blk_p, alpha)
+            else:
+                h = jax_local_conv_block(h, _fsdp_gather_tree(blk_p, blk_m, fsdp_axis), alpha, fp8_train=fp8_train)
+        else:
+            h = local_blk_ckpt(h, blk_p, alpha) if cfg.grad_checkpoint else jax_local_conv_block(h, blk_p, alpha, fp8_train=fp8_train)
 
     # ChunkRouter (FP32 kosinüs sınır tahmini)
-    wq = sp["chunk_router"]["w_q"]["weight"].astype(jnp.float32)
-    wk = sp["chunk_router"]["w_k"]["weight"].astype(jnp.float32)
+    cr_p = _fsdp_gather_tree(sp["chunk_router"], sm["chunk_router"] if sm is not None else None, fsdp_axis)
+    wq = cr_p["w_q"]["weight"].astype(jnp.float32)
+    wk = cr_p["w_k"]["weight"].astype(jnp.float32)
     hf = h.astype(jnp.float32)
     q = _linear(hf, wq)
     k = _linear(hf, wk)
@@ -1217,16 +1313,18 @@ def _apply_hnet_stage(
     # bias=False gereği scatter sonrası enc_to_inner ve gather öncesi inner_to_dec özdeştir
     d_in = h.shape[-1]
     h_packed = jnp.zeros((B, cur_cap + 1, d_in), dtype=h.dtype).at[b_idx, dst].set(h)[:, :cur_cap, :]
-    z_packed = _linear_q(h_packed, sp["enc_to_inner"]["weight"], fp8_train)
+    e2i_w = _fsdp_gather_leaf(sp["enc_to_inner"]["weight"], sm["enc_to_inner"]["weight"] if sm is not None else False, fsdp_axis)
+    z_packed = _linear_q(h_packed, e2i_w, fp8_train)
     p_packed = jnp.ones((B, cur_cap + 1), dtype=jnp.float32).at[b_idx, dst].set(p)[:, :cur_cap]
     inner_valid_mask = jnp.arange(cur_cap, dtype=jnp.int32)[None, :] < M_b[:, None]
 
+    inner_m = sm["inner"] if sm is not None else None
     if stage_idx + 1 < num_stages:
         o_inner, inner_ratio_loss, avg_loads, loop_probs, inner_stats = _apply_hnet_stage(
             z_packed, sp["inner"], backbone_state, cfg,
             stage_idx=stage_idx + 1, max_in_len=m_cap, alpha=alpha,
             valid_mask=inner_valid_mask, return_loop_probs=return_loop_probs,
-            fp8_train=fp8_train,
+            fp8_train=fp8_train, fsdp_axis=fsdp_axis, fsdp_mask=inner_m,
         )
     else:
         o_inner, avg_loads, loop_probs = _apply_global_backbone(
@@ -1236,23 +1334,37 @@ def _apply_hnet_stage(
             valid_mask=inner_valid_mask, return_loop_probs=return_loop_probs,
             detach_moe_input=cfg.detach_moe_input, n_kv_heads=cfg.n_kv_heads,
             rope_theta=cfg.rope_theta, grad_checkpoint=cfg.grad_checkpoint,
-            fp8_train=fp8_train,
+            fp8_train=fp8_train, fsdp_axis=fsdp_axis, fsdp_mask=inner_m,
         )
         inner_ratio_loss = jnp.asarray(0.0, dtype=jnp.float32)
         inner_stats = ()
 
     o_smooth = jax_causal_ema_scan(o_inner, p_packed)
-    o_dec_chunks = _linear_q(o_smooth, sp["inner_to_dec"]["weight"], fp8_train)
+    i2d_w = _fsdp_gather_leaf(sp["inner_to_dec"]["weight"], sm["inner_to_dec"]["weight"] if sm is not None else False, fsdp_axis)
+    o_dec_chunks = _linear_q(o_smooth, i2d_w, fp8_train)
     o_up_dec = jnp.take_along_axis(o_dec_chunks, m_t[..., None], axis=1)
 
     c_t = jnp.where(valid_b, p, 1.0 - p)
     ste_c = (c_t + jax.lax.stop_gradient(1.0 - c_t)).astype(h.dtype)[..., None]
-    dec_in = _linear_q(h, sp["enc_res"]["weight"], fp8_train) + ste_c * o_up_dec
+    er_w = _fsdp_gather_leaf(sp["enc_res"]["weight"], sm["enc_res"]["weight"] if sm is not None else False, fsdp_axis)
+    dec_in = _linear_q(h, er_w, fp8_train) + ste_c * o_up_dec
 
     dec_h = dec_in
     for i in range(len(sp["dec_blocks"])):
-        blk_p = sp["dec_blocks"][str(i)]
-        dec_h = local_blk_ckpt(dec_h, blk_p, alpha) if cfg.grad_checkpoint else jax_local_conv_block(dec_h, blk_p, alpha, fp8_train=fp8_train)
+        ks = str(i)
+        blk_p = sp["dec_blocks"][ks]
+        if sm is not None:
+            blk_m = sm["dec_blocks"][ks]
+            if cfg.grad_checkpoint:
+                dec_h = jax.checkpoint(
+                    lambda x_, bp_, a_, _bm=blk_m: jax_local_conv_block(
+                        x_, _fsdp_gather_tree(bp_, _bm, fsdp_axis), a_, use_ffn_remat=False, fp8_train=fp8_train
+                    )
+                )(dec_h, blk_p, alpha)
+            else:
+                dec_h = jax_local_conv_block(dec_h, _fsdp_gather_tree(blk_p, blk_m, fsdp_axis), alpha, fp8_train=fp8_train)
+        else:
+            dec_h = local_blk_ckpt(dec_h, blk_p, alpha) if cfg.grad_checkpoint else jax_local_conv_block(dec_h, blk_p, alpha, fp8_train=fp8_train)
 
     N = target_ratio
     if valid_mask is not None:
@@ -1287,9 +1399,13 @@ def apply_v2(
     return_loop_probs: bool = False,
     return_logits: bool = True,
     fp8_train: bool = False,
+    fsdp_axis: str = None,
+    fsdp_mask: dict = None,
 ):
     alpha_arr = jnp.asarray(alpha, dtype=jnp.float32)
-    h = params["byte_emb"]["weight"][idx]
+    fm = fsdp_mask if fsdp_axis is not None else None
+    emb_w = _fsdp_gather_leaf(params["byte_emb"]["weight"], fm["byte_emb"]["weight"] if fm else False, fsdp_axis)
+    h = emb_w[idx]
     backbone_state = state["backbone"]
     need_cmtp = (
         (targets is not None)
@@ -1297,22 +1413,27 @@ def apply_v2(
         and (cfg.chunk_mtp_weight > 0.0)
         and ("chunk_mtp_head" in params)
     )
+    stage_m = fm["stage"] if fm is not None else None
     if need_cmtp:
         dec_h, ratio_loss, avg_loads, loop_probs, stage_stats, chunk_info = _apply_hnet_stage(
             h, params["stage"], backbone_state, cfg,
             stage_idx=0, max_in_len=cfg.seq_len, alpha=alpha_arr,
             valid_mask=None, return_loop_probs=return_loop_probs, return_chunk_info=True,
-            fp8_train=fp8_train,
+            fp8_train=fp8_train, fsdp_axis=fsdp_axis, fsdp_mask=stage_m,
         )
     else:
         dec_h, ratio_loss, avg_loads, loop_probs, stage_stats = _apply_hnet_stage(
             h, params["stage"], backbone_state, cfg,
             stage_idx=0, max_in_len=cfg.seq_len, alpha=alpha_arr,
             valid_mask=None, return_loop_probs=return_loop_probs, return_chunk_info=False,
-            fp8_train=fp8_train,
+            fp8_train=fp8_train, fsdp_axis=fsdp_axis, fsdp_mask=stage_m,
         )
     dec_norm = rms_norm(dec_h, params["out_norm"]["weight"])
-    logits = _linear(dec_norm, params["lm_head"]["weight"]) if (return_logits or targets is None) else None
+    if return_logits or targets is None:
+        lm_w = _fsdp_gather_leaf(params["lm_head"]["weight"], fm["lm_head"]["weight"] if fm else False, fsdp_axis)
+        logits = _linear(dec_norm, lm_w)
+    else:
+        logits = None
 
     loss = None
     main_loss = None
@@ -1320,7 +1441,8 @@ def apply_v2(
     if targets is not None:
         extra = jnp.asarray(cfg.ratio_loss_weight, dtype=jnp.float32) * ratio_loss
         loss, main_loss = _compute_losses_and_mtp(
-            dec_norm, logits, params, targets, extra, use_mtp, fp8_train=fp8_train
+            dec_norm, logits, params, targets, extra, use_mtp, fp8_train=fp8_train,
+            fsdp_axis=fsdp_axis, fsdp_mask=fm,
         )
         if need_cmtp:
             o_inner, dst, cur_cap = chunk_info
@@ -1335,7 +1457,11 @@ def apply_v2(
             chunk_targets = jnp.full((B, cur_cap + 1, K), -100, dtype=y_full.dtype).at[b_idx, dst].set(byte_windows)[:, :cur_cap, :]
 
             c_h = rms_norm(o_inner, params["chunk_mtp_norm"]["weight"])
-            head_w = params["chunk_mtp_head"]["weight"]
+            head_w = _fsdp_gather_leaf(
+                params["chunk_mtp_head"]["weight"],
+                fm["chunk_mtp_head"]["weight"] if fm else False,
+                fsdp_axis,
+            )
             n_h = len(params["chunk_mtp_projs"])
             cmtp_total = jnp.asarray(0.0, dtype=jnp.float32)
             active_h = 0
@@ -1343,7 +1469,12 @@ def apply_v2(
                 shift = h_idx + 1
                 if cur_cap <= shift:
                     break
-                proj_w = params["chunk_mtp_projs"][str(h_idx)]["0"]["weight"]
+                hs = str(h_idx)
+                proj_w = _fsdp_gather_leaf(
+                    params["chunk_mtp_projs"][hs]["0"]["weight"],
+                    fm["chunk_mtp_projs"][hs]["0"]["weight"] if fm else False,
+                    fsdp_axis,
+                )
                 c_h = c_h + jax.nn.silu(_linear(c_h, proj_w))
                 cmtp_h = chunked_linear_ce_jax(
                     c_h[:, :-shift, :],
@@ -1474,6 +1605,8 @@ def apply_jax_model(
     return_logits: bool = True,
     fp4_qad: bool = False,
     fp8_train: bool = False,
+    fsdp_axis: str = None,
+    fsdp_mask: dict = None,
 ):
     eff_params = quantize_params_fp4_qad_jax(params, ste=True) if fp4_qad else params
     ver = str(version).lower().strip()
@@ -1483,12 +1616,12 @@ def apply_jax_model(
             eff_params, state, cfg, idx,
             targets=targets, alpha=alpha, use_mtp=use_mtp,
             return_loop_probs=return_loop_probs, return_logits=return_logits,
-            fp8_train=use_fp8,
+            fp8_train=use_fp8, fsdp_axis=fsdp_axis, fsdp_mask=fsdp_mask,
         )
     return apply_v1(
         eff_params, state, cfg, idx,
         targets=targets, alpha=alpha, use_mtp=use_mtp, return_loop_probs=return_loop_probs,
-        fp8_train=use_fp8,
+        fp8_train=use_fp8, fsdp_axis=fsdp_axis, fsdp_mask=fsdp_mask,
     )
 
 
@@ -1651,10 +1784,39 @@ def muon_hybrid_step(
     use_sr: bool = True,
     ns_steps: int = 5,
     grad_clip: float = 1.0,
+    fsdp_axis: str = None,
+    fsdp_mask: dict = None,
+    dp_n: int = 1,
 ):
-    """Saf fonksiyonel @jax.jit uyumlu BF16+SR Muon + AdamW hibrit adımı."""
-    leaves_g = jax.tree_util.tree_leaves(grads)
-    sq_norm = sum(jnp.sum(g.astype(jnp.float32) ** 2) for g in leaves_g)
+    """Saf fonksiyonel @jax.jit uyumlu BF16+SR Muon + AdamW hibrit adımı (FSDP/ZeRO-3 sharded destekli)."""
+    # Yol sırasına göre her parametreye deterministik PRNG key ata + Muon kanonik şekil gruplaması
+    flat_items = []
+
+    def _collect_all(p_t, g_t, s_t, m_t, prefix=""):
+        if isinstance(p_t, dict):
+            for k in p_t.keys():
+                sub = f"{prefix}.{k}" if prefix else str(k)
+                _collect_all(p_t[k], g_t[k], s_t[k], m_t[k] if isinstance(m_t, dict) else None, sub)
+        else:
+            flat_items.append((prefix, p_t, g_t, s_t, bool(m_t) if fsdp_axis is not None else False))
+
+    _collect_all(params, grads, opt_state["pstate"], fsdp_mask)
+
+    if fsdp_axis is not None:
+        sh_sq = sum(
+            (jnp.sum(g.astype(jnp.float32) ** 2) for _, _, g, _, sh in flat_items if sh),
+            jnp.asarray(0.0, dtype=jnp.float32),
+        )
+        rep_sq = sum(
+            (jnp.sum(g.astype(jnp.float32) ** 2) for _, _, g, _, sh in flat_items if not sh),
+            jnp.asarray(0.0, dtype=jnp.float32),
+        )
+        sq_norm = jax.lax.psum(sh_sq, fsdp_axis) + rep_sq
+        rank = jax.lax.axis_index(fsdp_axis)
+    else:
+        sq_norm = sum(jnp.sum(g.astype(jnp.float32) ** 2) for _, _, g, _, _ in flat_items)
+        rank = None
+
     gnorm = jnp.sqrt(sq_norm + 1e-12)
     clip_coef = jnp.minimum(1.0, grad_clip / jnp.maximum(gnorm, 1e-6))
 
@@ -1667,27 +1829,17 @@ def muon_hybrid_step(
     bc2 = jnp.asarray(1.0, dtype=jnp.float32) - jnp.power(jnp.asarray(b2, dtype=jnp.float32), step_num.astype(jnp.float32))
     step_size_adam = adam_lr_eff / bc1
 
-    # Yol sırasına göre her parametreye deterministik PRNG key ata + Muon kanonik şekil gruplaması
-    flat_items = []
-
-    def _collect_all(p_t, g_t, s_t, prefix=""):
-        if isinstance(p_t, dict):
-            for k in p_t.keys():
-                sub = f"{prefix}.{k}" if prefix else str(k)
-                _collect_all(p_t[k], g_t[k], s_t[k], sub)
-        else:
-            flat_items.append((prefix, p_t, g_t, s_t))
-
-    _collect_all(params, grads, opt_state["pstate"])
     out_leaves = {}
     muon_groups = {}
 
-    for idx, (path, p, g, st) in enumerate(flat_items):
+    for idx, (path, p, g, st, is_sharded) in enumerate(flat_items):
         p_key = jax.random.fold_in(key, idx)
+        if is_sharded and rank is not None:
+            p_key = jax.random.fold_in(p_key, rank)
         gf = g.astype(jnp.float32) * clip_coef
         pf = p.astype(jnp.float32)
 
-        if is_muon_param(path, p):
+        if "buf" in st:
             buf_f = st["buf"].astype(jnp.float32) * momentum + gf
             g_nest = gf + momentum * buf_f
             if p.dtype == jnp.bfloat16:
@@ -1697,15 +1849,26 @@ def muon_hybrid_step(
                 k_p = p_key
                 buf_out = buf_f.astype(st["buf"].dtype)
 
-            r, c = p.shape[-2], p.shape[-1]
-            cnt = int(p.size) // (r * c)
-            g_mat = g_nest.reshape(cnt, r, c).astype(jnp.bfloat16)
+            if is_sharded and p.ndim == 2:
+                local_r, c = p.shape[0], p.shape[1]
+                r = local_r * int(dp_n)
+                cnt = 1
+                g_full = jax.lax.all_gather(g_nest.astype(jnp.bfloat16), fsdp_axis, axis=0, tiled=True)
+                g_mat = g_full.reshape(1, r, c)
+                is_2d_sh = True
+            else:
+                r, c = p.shape[-2], p.shape[-1]
+                local_r = r
+                cnt = int(p.size) // (r * c)
+                g_mat = g_nest.reshape(cnt, r, c).astype(jnp.bfloat16)
+                is_2d_sh = False
+
             if r > c:
                 g_mat = jnp.swapaxes(g_mat, -2, -1)
                 canon = (c, r)
             else:
                 canon = (r, c)
-            muon_groups.setdefault(canon, []).append((path, p, pf, k_p, buf_out, r, c, cnt, g_mat))
+            muon_groups.setdefault(canon, []).append((path, p, pf, k_p, buf_out, r, c, cnt, g_mat, is_2d_sh, local_r))
         else:
             m_new = b1 * st["m"].astype(jnp.float32) + (1.0 - b1) * gf
             v_new = b2 * st["v"].astype(jnp.float32) + (1.0 - b2) * (gf * gf)
@@ -1725,12 +1888,15 @@ def muon_hybrid_step(
         stacked = jnp.concatenate([it[8] for it in items], axis=0)
         u_stacked = zeropower_via_newtonschulz5_jax(stacked, steps=ns_steps).astype(jnp.float32)
         pos = 0
-        for path, p, pf, k_p, buf_out, r, c, cnt, _ in items:
+        for path, p, pf, k_p, buf_out, r, c, cnt, _, is_2d_sh, local_r in items:
             upd = u_stacked[pos : pos + cnt]
             pos += cnt
             if r > c:
                 upd = jnp.swapaxes(upd, -2, -1)
-            upd = upd.reshape(p.shape)
+            if is_2d_sh:
+                upd = jax.lax.dynamic_slice_in_dim(upd[0], rank * local_r, local_r, axis=0)
+            else:
+                upd = upd.reshape(p.shape)
             rms_scale = 0.2 * math.sqrt(max(r, c))
             p_new = pf * (1.0 - muon_lr_eff * weight_decay) - (muon_lr_eff * rms_scale) * upd
             if p.dtype == jnp.bfloat16:

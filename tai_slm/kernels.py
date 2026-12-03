@@ -1423,6 +1423,7 @@ class BF16SRAdamW(torch.optim.Optimizer):
         self.use_sr = use_sr
         self.m_dtype = m_dtype
         self._step_count = 0
+        self._resume_step = 0
         self._graph_mode = False
         self._lr_t = None
         self._b1_pow = None
@@ -1435,12 +1436,63 @@ class BF16SRAdamW(torch.optim.Optimizer):
     def _ensure_gpu_scalars(self, device: torch.device):
         if self._lr_t is None:
             init_lr = float(self.param_groups[0]["lr"])
+            b1, b2 = self.param_groups[0].get("betas", (0.9, 0.95))
+            sc = int(self._resume_step)
+            b1p = float(b1) ** sc if sc > 0 else 1.0
+            b2p = float(b2) ** sc if sc > 0 else 1.0
             self._lr_t = torch.tensor(init_lr, dtype=torch.float32, device=device)
-            self._b1_pow = torch.tensor(1.0, dtype=torch.float32, device=device)
-            self._b2_pow = torch.tensor(1.0, dtype=torch.float32, device=device)
-            self._bc1_t = torch.tensor(1.0, dtype=torch.float32, device=device)
-            self._bc2_t = torch.tensor(1.0, dtype=torch.float32, device=device)
-            self._step_t = torch.tensor(0, dtype=torch.int32, device=device)
+            self._b1_pow = torch.tensor(b1p, dtype=torch.float32, device=device)
+            self._b2_pow = torch.tensor(b2p, dtype=torch.float32, device=device)
+            self._bc1_t = torch.tensor(1.0 - b1p, dtype=torch.float32, device=device)
+            self._bc2_t = torch.tensor(1.0 - b2p, dtype=torch.float32, device=device)
+            self._step_t = torch.tensor(sc, dtype=torch.int32, device=device)
+
+    def state_dict(self):
+        cur_step = int(self._step_t.item()) if self._step_t is not None else int(self._step_count)
+        return {"optimizer": super().state_dict(), "step_count": cur_step}
+
+    def load_state_dict(self, state_dict):
+        wrapped = isinstance(state_dict, dict) and ("optimizer" in state_dict)
+        opt_sd = state_dict["optimizer"] if wrapped else state_dict
+        step_count = int(state_dict.get("step_count", 0)) if isinstance(state_dict, dict) else 0
+
+        saved_m_by_gp = {}
+        saved_v_by_gp = {}
+        raw_state = opt_sd.get("state", {})
+        for g_idx, (sg, cg) in enumerate(zip(opt_sd.get("param_groups", []), self.param_groups)):
+            for p_idx, sid in enumerate(sg.get("params", [])):
+                st = raw_state.get(sid)
+                if isinstance(st, dict):
+                    if "m" in st and torch.is_tensor(st["m"]):
+                        saved_m_by_gp[(g_idx, p_idx)] = st["m"]
+                    if "v" in st and torch.is_tensor(st["v"]):
+                        saved_v_by_gp[(g_idx, p_idx)] = st["v"]
+
+        super().load_state_dict(opt_sd)
+
+        for g_idx, cg in enumerate(self.param_groups):
+            for p_idx, p in enumerate(cg.get("params", [])):
+                st = self.state.get(p)
+                if not isinstance(st, dict) or not st:
+                    continue
+                if (g_idx, p_idx) in saved_m_by_gp:
+                    st["m"] = saved_m_by_gp[(g_idx, p_idx)].detach().clone().to(device=p.device, dtype=self.m_dtype).contiguous()
+                elif "m" in st and torch.is_tensor(st["m"]):
+                    st["m"] = st["m"].to(device=p.device, dtype=self.m_dtype).contiguous()
+                if (g_idx, p_idx) in saved_v_by_gp:
+                    st["v"] = saved_v_by_gp[(g_idx, p_idx)].detach().clone().to(device=p.device, dtype=torch.float32).contiguous()
+                elif "v" in st and torch.is_tensor(st["v"]):
+                    st["v"] = st["v"].to(device=p.device, dtype=torch.float32).contiguous()
+
+        self._step_count = step_count
+        self._resume_step = step_count
+        self._lr_t = None
+        self._b1_pow = None
+        self._b2_pow = None
+        self._bc1_t = None
+        self._bc2_t = None
+        self._step_t = None
+        self._grouped_cache.clear()
 
     def set_lr(self, lr: float):
         for g in self.param_groups:
@@ -1716,6 +1768,7 @@ class BF16SRMuonHybrid(torch.optim.Optimizer):
         self.use_sr = use_sr
         self.ns_steps = ns_steps
         self._step_count = 0
+        self._resume_step = 0
         self._base_muon_lr = lr
         self._base_adam_lr = adam_lr
         self._graph_mode = False
@@ -1729,7 +1782,28 @@ class BF16SRMuonHybrid(torch.optim.Optimizer):
         if self._muon_lr_t is None:
             init_lr = float(self.param_groups[0]["lr"])
             self._muon_lr_t = torch.tensor(init_lr, dtype=torch.float32, device=device)
-            self._step_t = torch.tensor(0, dtype=torch.int32, device=device)
+            self._step_t = torch.tensor(int(self._resume_step), dtype=torch.int32, device=device)
+
+    def state_dict(self):
+        cur_step = int(self._step_t.item()) if self._step_t is not None else int(self._step_count)
+        return {
+            "muon": super().state_dict(),
+            "adam": self.adam_opt.state_dict(),
+            "step_count": cur_step,
+        }
+
+    def load_state_dict(self, state_dict):
+        super().load_state_dict(state_dict["muon"])
+        for p, st in self.state.items():
+            if isinstance(st, dict) and "buf" in st and torch.is_tensor(st["buf"]):
+                st["buf"] = st["buf"].to(device=p.device, dtype=p.dtype).contiguous()
+        self.adam_opt.load_state_dict(state_dict["adam"])
+        sc = int(state_dict.get("step_count", 0))
+        self._step_count = sc
+        self._resume_step = sc
+        self._muon_lr_t = None
+        self._step_t = None
+        self._batched_cache.clear()
 
     def set_graph_mode(self, enabled: bool):
         self._graph_mode = enabled

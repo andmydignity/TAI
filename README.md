@@ -20,9 +20,9 @@ TAI/
 │   ├── jax_slm.py           # Sıfır Flax/Optax/Torch bağımlılıklı saf JAX/XLA v1.1 & v2 + JIT Prefill, jax.lax.cond/fori_loop Decode, Rowwise FP8, BF16 MoE & NVFP4 QAD + Baking
 │   ├── ckpt_convert.py      # Kayıpsız çift yönlü JAX (.npz uint16-BF16 + fp4_qad) <-> PyTorch (.pt strict=True) çevirici
 │   ├── data.py              # Ayrıştırılmış ByteSource (Memmap/Stream/TextFile) & lazy TorchBatchFeeder / JaxBatchFeeder
-│   └── trainer.py           # Birleşik PyTorch/Triton & Saf JAX/XLA eğitim motoru (TrainConfig + train(), --grad-accum)
+│   └── trainer.py           # Birleşik PyTorch/Triton & Saf JAX/XLA eğitim motoru (TrainConfig + train(), --grad-accum, tam durum checkpoint/resume, canlı MoE loglama)
 ├── scripts/
-│   ├── train_pretrain.py    # Tek birleşik pretraining CLI (--backend auto|torch|jax --model v1|v2 --grad-accum --fp8)
+│   ├── train_pretrain.py    # Tek birleşik pretraining CLI (--backend auto|torch|jax --model v1|v2 --grad-accum --fp8 --save-dir --resume)
 │   └── train_fp4_qad.py     # BF16 Öğretmen -> NVFP4 E2M1 (Block=16) Öğrenci KL QAD damıtma (--backend auto|torch|jax)
 ├── tests/
 │   ├── test_data.py         # ByteSource (Memmap/Stream/TextFile), Torch/JAX BatchFeeder ve ayrıştırılmış eğitim testleri
@@ -108,6 +108,9 @@ python3 scripts/train_pretrain.py --backend auto --model v2 --target-ratios 3.0,
 
 # Pretraining (Saf JAX/XLA — TPU v6e / GPU / CPU)
 python3 scripts/train_pretrain.py --backend jax --model v2 --seq-len 4096 --batch-size 16 --steps 1500
+
+# Colab / Google Drive Kesintiye Dayanıklı Eğitim (Optimizer momentum + adım + veri imleci + canlı MoE dağılımı + metrics.jsonl)
+python3 scripts/train_pretrain.py --backend auto --model v2 --seq-len 4096 --batch-size 8 --steps 10000 --save-dir /content/drive/MyDrive/tai_slm_ckpt --save-every 500 --keep-last 3 --log-every 100 --resume auto
 
 # NVFP4 QAD Damıtma (4-Bit — PyTorch/Triton veya JAX/XLA --backend jax)
 python3 scripts/train_fp4_qad.py --backend auto --ckpt tai_slm_v2_bf16_folded_4096b.pt --out tai_slm_v2_fp4_qad_4096b.pt --steps 250 --batch-size 4

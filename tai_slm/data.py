@@ -36,6 +36,14 @@ class ByteSource(ABC):
     def close(self) -> None:
         """Varsa açık dosya/akış kaynaklarını kapatır."""
 
+    def state_dict(self) -> dict:
+        """Devam ettirme (resume) için veri imlecini serileştirir."""
+        return {}
+
+    def load_state_dict(self, state: dict) -> None:
+        """Kaydedilmiş veri imlecini geri yükler."""
+        return None
+
 
 class MemmapByteSource(ByteSource):
     """np.memmap veya uint8 numpy dizisinden rastgele (B, L+1) pencereler örnekler."""
@@ -49,6 +57,13 @@ class MemmapByteSource(ByteSource):
 
     def __len__(self) -> int:
         return len(self._arr)
+
+    def state_dict(self) -> dict:
+        return {"type": "memmap", "rng_state": self.rng.bit_generator.state}
+
+    def load_state_dict(self, state: dict) -> None:
+        if isinstance(state, dict) and state.get("type") == "memmap" and "rng_state" in state:
+            self.rng.bit_generator.state = state["rng_state"]
 
     def next_batch(self, batch_size: int, seq_len: int, out: Optional[np.ndarray] = None) -> np.ndarray:
         max_start = len(self._arr) - seq_len - 1
@@ -107,6 +122,7 @@ class StreamByteSource(ByteSource):
         self._encoding = encoding
         self._strip_docs = bool(strip_docs)
         self._buf = bytearray()
+        self._docs_seen = 0
         self._lock = threading.Lock()
 
     def _next_doc_bytes(self) -> bytes:
@@ -132,7 +148,22 @@ class StreamByteSource(ByteSource):
                     s = s.strip()
                 b = s.encode(self._encoding, errors="replace")
             if b:
+                self._docs_seen += 1
                 return b
+
+    def state_dict(self) -> dict:
+        return {"type": "stream", "docs_seen": int(self._docs_seen)}
+
+    def load_state_dict(self, state: dict) -> None:
+        if isinstance(state, dict) and state.get("type") == "stream":
+            target = max(0, int(state.get("docs_seen", 0)))
+            with self._lock:
+                if self._docs_seen == 0 and target > 0:
+                    try:
+                        for _ in range(target):
+                            self._next_doc_bytes()
+                    except StopIteration:
+                        pass
 
     def _fill_at_least(self, need: int) -> None:
         while len(self._buf) < need:
@@ -219,6 +250,8 @@ class HuggingFaceByteSource(StreamByteSource):
         self.streaming = bool(streaming)
         self.load_dataset_kwargs = dict(load_dataset_kwargs)
         self._epoch = 0
+        self._docs_in_epoch = 0
+        self._resume_skip = 0
 
         def _extract(row):
             if callable(text_field):
@@ -242,10 +275,19 @@ class HuggingFaceByteSource(StreamByteSource):
             )
             if self.shuffle_buffer > 0:
                 ds = ds.shuffle(seed=self.seed + self._epoch, buffer_size=self.shuffle_buffer)
+            skip_n = self._resume_skip
+            if skip_n > 0:
+                if hasattr(ds, "skip"):
+                    ds = ds.skip(skip_n)
+                self._docs_in_epoch = skip_n
+                self._resume_skip = 0
+            else:
+                self._docs_in_epoch = 0
             self._epoch += 1
             for row in ds:
                 val = _extract(row)
                 if val is not None:
+                    self._docs_in_epoch += 1
                     yield val
 
         super().__init__(
@@ -254,6 +296,22 @@ class HuggingFaceByteSource(StreamByteSource):
             eos_bytes=eos_bytes,
             strip_docs=strip_docs,
         )
+
+    def state_dict(self) -> dict:
+        return {
+            "type": "hf",
+            "epoch": int(max(0, self._epoch - 1)),
+            "docs_in_epoch": int(self._docs_in_epoch),
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        if isinstance(state, dict) and state.get("type") == "hf":
+            with self._lock:
+                self._epoch = max(0, int(state.get("epoch", 0)))
+                self._resume_skip = max(0, int(state.get("docs_in_epoch", 0)))
+                self._docs_in_epoch = self._resume_skip
+                self._iter = None
+                self._buf.clear()
 
 
 def open_memmap_splits(

@@ -5,8 +5,10 @@ TAI-SLM Birleşik Eğitim Motoru (PyTorch/Triton & Saf JAX/XLA).
 """
 
 import os
+import json
 import time
 import math
+import shutil
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Optional
@@ -70,6 +72,12 @@ class TrainConfig:
     moe_bias_cooldown_frac: float = 0.10
     grad_checkpoint: bool = False
     fp8: str = "auto"              # "auto" | "on" | "off" | "emulate"
+    # Checkpointleme (Colab / Drive güvenli) ve canlı loglama
+    save_dir: Optional[str] = None
+    save_every: int = 0
+    keep_last: int = 3
+    resume: Optional[str] = None   # Yol veya "auto" (<save_dir>/latest.* veya --ckpt)
+    log_every: int = 0             # 0 -> max(1, steps // 6)
 
 
 def resolve_backend(backend: str = "auto") -> str:
@@ -158,6 +166,140 @@ def _resolve_sources(
     return tr_src, (val_source if val_source is not None else va_src), desc
 
 
+def _atomic_torch_save(obj, path: str) -> None:
+    import torch
+    abs_path = os.path.abspath(path)
+    d = os.path.dirname(abs_path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp_path = f"{abs_path}.tmp"
+    try:
+        with open(tmp_path, "wb") as f:
+            torch.save(obj, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def _copy_atomic(src_path: str, dst_path: str) -> None:
+    abs_dst = os.path.abspath(dst_path)
+    d = os.path.dirname(abs_dst)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp_dst = f"{abs_dst}.tmp"
+    try:
+        shutil.copy2(src_path, tmp_dst)
+        with open(tmp_dst, "rb") as f:
+            os.fsync(f.fileno())
+        os.replace(tmp_dst, abs_dst)
+    except Exception:
+        if os.path.exists(tmp_dst):
+            try:
+                os.remove(tmp_dst)
+            except OSError:
+                pass
+        raise
+
+
+def _rotate_step_checkpoints(save_dir: Optional[str], ext: str, keep_last: int) -> None:
+    if not save_dir or keep_last <= 0 or not os.path.isdir(save_dir):
+        return
+    suffix = f".{ext}"
+    files = sorted(
+        f for f in os.listdir(save_dir)
+        if f.startswith("step_") and f.endswith(suffix)
+    )
+    excess = len(files) - int(keep_last)
+    for fname in files[:max(0, excess)]:
+        try:
+            os.remove(os.path.join(save_dir, fname))
+        except OSError:
+            pass
+
+
+def _resolve_resume_path(tcfg: TrainConfig, ext: str) -> Optional[str]:
+    res = tcfg.resume
+    if res is None or str(res).strip() == "":
+        return None
+    r_str = str(res).strip()
+    if r_str.lower() == "auto":
+        candidates = []
+        if tcfg.save_dir:
+            candidates.append(os.path.join(tcfg.save_dir, f"latest.{ext}"))
+        if tcfg.ckpt:
+            candidates.append(tcfg.ckpt)
+        for cand in candidates:
+            if cand and os.path.isfile(cand):
+                return cand
+        return None
+    if os.path.isfile(r_str):
+        return r_str
+    raise FileNotFoundError(f"Resume checkpoint bulunamadı: {r_str}")
+
+
+def _compute_moe_stats(loads_per_core, biases_per_core, top_k: int, num_experts: int) -> list:
+    n_e = max(1, int(num_experts))
+    k_val = max(1.0, float(top_k))
+    ideal = 100.0 / float(n_e)
+    max_ent = math.log(n_e) if n_e > 1 else 1.0
+    stats = []
+    for idx, (loads, biases) in enumerate(zip(loads_per_core, biases_per_core)):
+        raw_l = [max(0.0, float(v)) for v in loads]
+        pcts = [v / k_val * 100.0 for v in raw_l]
+        tot_l = sum(raw_l)
+        if tot_l > 0.0 and n_e > 1:
+            h_val = -sum((v / tot_l) * math.log(max(v / tot_l, 1e-12)) for v in raw_l if v > 0.0)
+            h_norm = max(0.0, min(1.0, h_val / max_ent))
+        else:
+            h_norm = 1.0
+        min_p = min(pcts) if pcts else 0.0
+        max_p = max(pcts) if pcts else 0.0
+        b_floats = [float(b) for b in biases]
+        stats.append({
+            "core": idx,
+            "pct": [round(p, 1) for p in pcts],
+            "ideal": round(ideal, 1),
+            "min": round(min_p, 1),
+            "max": round(max_p, 1),
+            "imbalance": round(max_p / max(ideal, 1e-6), 2),
+            "entropy": round(h_norm, 3),
+            "dead": sum(1 for p in pcts if p < 0.5),
+            "bias": [round(b, 3) for b in b_floats],
+            "bias_min": round(min(b_floats) if b_floats else 0.0, 3),
+            "bias_max": round(max(b_floats) if b_floats else 0.0, 3),
+        })
+    return stats
+
+
+def _format_moe_lines(stats_list: list) -> list:
+    lines = []
+    single = len(stats_list) == 1
+    for s in stats_list:
+        tag = "  MoE Load :" if single else f"  MoE C{s['core']:<2d}  :"
+        lines.append(
+            f"{tag} {s['pct']}% (ideal={s['ideal']:.1f}% | min-max={s['min']:.1f}-{s['max']:.1f}% | "
+            f"max/id={s['imbalance']:.2f}x | H={s['entropy']:.3f} | dead={s['dead']} | "
+            f"bias=[{s['bias_min']:+.3f}..{s['bias_max']:+.3f}])"
+        )
+    return lines
+
+
+def _append_metrics_jsonl(save_dir: Optional[str], record: dict) -> None:
+    if not save_dir:
+        return
+    os.makedirs(save_dir, exist_ok=True)
+    m_path = os.path.join(save_dir, "metrics.jsonl")
+    with open(m_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
 # =========================================================
 # PyTorch / Triton Backend
 # =========================================================
@@ -231,11 +373,42 @@ def train_torch(
     if use_cuda_graph:
         model.set_dual_stream(False)
 
+    resume_path = _resolve_resume_path(tcfg, "pt")
+    ckpt_save_dir = tcfg.save_dir
+    if ckpt_save_dir is None and tcfg.save_every > 0:
+        ckpt_save_dir = os.path.dirname(os.path.abspath(tcfg.ckpt)) if tcfg.ckpt else "checkpoints"
+
     params_before = sum(p.numel() for p in model.parameters())
     mb_before = sum(p.numel() * p.element_size() for p in model.parameters()) / (1024 ** 2)
+    is_folded = bool(is_v2 and (not cfg.use_foldable_ffn))
+    fold_step = None
+    fold_err = 0.0
+    start_step = 0
+    last_val_loss = None
+    resumed_ck = None
+
+    if resume_path is not None:
+        resumed_ck = torch.load(resume_path, map_location="cpu", weights_only=False)
+        if resumed_ck.get("folded", False) and not is_folded:
+            model.set_fold_anneal(0.0)
+            model.fold_all()
+            is_folded = True
+        model.load_state_dict(resumed_ck["model"], strict=True)
+        model = model.to(device=device, dtype=torch.bfloat16)
+        if "moe_last_load" in resumed_ck and resumed_ck["moe_last_load"] is not None:
+            cores_list = model.cores if is_v2 else [model.core]
+            for c_blk, ld in zip(cores_list, resumed_ck["moe_last_load"]):
+                c_blk.moe.last_expert_load.copy_(torch.as_tensor(ld, dtype=torch.float32, device=device))
+        start_step = int(resumed_ck.get("step", 0))
+        fold_step = resumed_ck.get("fold_step", None)
+        fold_err = float(resumed_ck.get("fold_err", 0.0))
+        last_val_loss = resumed_ck.get("val_loss", None)
+
     muon_params, adam_params = split_muon_adam_params(model)
     n_muon = sum(p.numel() for p in muon_params)
     n_adam = sum(p.numel() for p in adam_params)
+    params_after = sum(p.numel() for p in model.parameters())
+    mb_after = sum(p.numel() * p.element_size() for p in model.parameters()) / (1024 ** 2)
 
     print(f"Backend      : PyTorch/Triton ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'})")
     print(f"Veri Kaynağı : {data_desc}")
@@ -257,7 +430,7 @@ def train_torch(
         print(f"Model        : TAI-SLM v2 (H-Net ratios={cfg.target_ratios}, M_cap={caps}, {seq_len}B ctx, T={cfg.num_loops} Loop, {conv_tag}ShortConv+SWA-{cfg.swa_window}, {gqa_tag}{qk_tag}{depth_tag}, {cfg.num_experts}E Top-{cfg.top_k}, {mtp_tag}{cmtp_hdr}, {norm_tag}, {ffn_tag}{ckpt_tag})")
     else:
         print(f"Model        : TAI-SLM v1.1 ({tcfg.patch_size}B BLT, {seq_len}B ctx, T={cfg.num_loops} Loop, 2xShortConv+SWA, {cfg.num_experts}E Top-{cfg.top_k}, Byte-MTP)")
-    print(f"Eğitim Param : {params_before / 1e6:.2f}M (Muon: {n_muon/1e6:.2f}M @ 4B/p | AdamW: {n_adam/1e6:.2f}M @ 8B/p) | BF16: {mb_before:.2f} MB")
+    print(f"Eğitim Param : {params_after / 1e6:.2f}M (Muon: {n_muon/1e6:.2f}M @ 4B/p | AdamW: {n_adam/1e6:.2f}M @ 8B/p) | BF16: {mb_after:.2f} MB")
     if not use_cuda_graph:
         cg_str = "OFF (Eager)"
     elif is_v2 and (not cfg.use_foldable_ffn):
@@ -266,7 +439,9 @@ def train_torch(
         cg_str = "ON (2-Faz: [3L] + Katlanmış [F])"
     ga_str = f" | GA: {grad_accum} (Eff: {batch_size * seq_len * grad_accum // 1024}KB/step)" if grad_accum > 1 else ""
     fp8_str = f" | FP8: {fp8_mode}" if fp8_mode != "off" else ""
-    print(f"Optimizer    : BF16SRMuonHybrid (SR=ON) | CUDA Graph: {cg_str}{fp8_str}{ga_str} | Steps: {max_steps}")
+    ckpt_str = f" | SaveEvery: {tcfg.save_every} ({ckpt_save_dir})" if (ckpt_save_dir and tcfg.save_every > 0) else (f" | SaveDir: {ckpt_save_dir}" if ckpt_save_dir else "")
+    res_str = f" | Resume: {resume_path} (step {start_step})" if resume_path else ""
+    print(f"Optimizer    : BF16SRMuonHybrid (SR=ON) | CUDA Graph: {cg_str}{fp8_str}{ga_str}{ckpt_str}{res_str} | Steps: {max_steps}")
     print("-" * 98, flush=True)
 
     @torch.no_grad()
@@ -292,6 +467,52 @@ def train_torch(
         adam_lr=tcfg.max_lr, adam_betas=(0.9, 0.95),
         weight_decay=tcfg.weight_decay, use_sr=True,
     )
+    if resumed_ck is not None:
+        if resumed_ck.get("optimizer") is not None:
+            opt.load_state_dict(resumed_ck["optimizer"])
+        rng_ck = resumed_ck.get("rng")
+        if isinstance(rng_ck, dict):
+            if rng_ck.get("torch") is not None:
+                torch.set_rng_state(rng_ck["torch"].cpu())
+            if device.type == "cuda" and rng_ck.get("cuda") is not None:
+                torch.cuda.set_rng_state(rng_ck["cuda"].cpu(), device)
+            if rng_ck.get("numpy") is not None:
+                np.random.set_state(rng_ck["numpy"])
+        if resumed_ck.get("data_state") and hasattr(tr_src, "load_state_dict"):
+            tr_src.load_state_dict(resumed_ck["data_state"])
+        resumed_ck = None
+
+    def _extract_torch_moe_stats():
+        cores = model.cores if is_v2 else [model.core]
+        loads = [c.moe.last_expert_load.detach().float().cpu().tolist() for c in cores]
+        biases = [c.moe.expert_bias.detach().float().cpu().tolist() for c in cores]
+        return _compute_moe_stats(loads, biases, cfg.top_k, cfg.num_experts)
+
+    def _save_torch_state(path: str, cur_step: int, cur_val_loss=None) -> None:
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        cores = model.cores if is_v2 else [model.core]
+        rng_state = {
+            "torch": torch.get_rng_state().cpu(),
+            "cuda": torch.cuda.get_rng_state(device).cpu() if device.type == "cuda" else None,
+            "numpy": np.random.get_state(),
+        }
+        payload = {
+            "arch": tcfg.model,
+            "model": model.state_dict(),
+            "optimizer": opt.state_dict(),
+            "step": int(cur_step),
+            "folded": bool(is_folded),
+            "fold_step": fold_step,
+            "fold_err": float(fold_err),
+            "moe_last_load": [c.moe.last_expert_load.detach().float().cpu() for c in cores],
+            "rng": rng_state,
+            "data_state": tr_src.state_dict() if hasattr(tr_src, "state_dict") else {},
+            "dataset": tcfg.data,
+            "config": cfg.to_dict(),
+            "val_loss": float(cur_val_loss) if cur_val_loss is not None else None,
+        }
+        _atomic_torch_save(payload, path)
 
     static_xb = torch.empty((batch_size, seq_len), dtype=torch.long, device=device)
     static_yb = torch.empty((batch_size, seq_len), dtype=torch.long, device=device)
@@ -327,13 +548,7 @@ def train_torch(
         torch.cuda.reset_peak_memory_stats()
     bytes_per_step = batch_size * seq_len * grad_accum
     warmup_steps = min(60, max(1, max_steps // 10))
-    log_every = max(1, max_steps // 6)
-
-    is_folded = bool(is_v2 and (not cfg.use_foldable_ffn))
-    fold_step = None
-    fold_err = 0.0
-    params_after = params_before
-    mb_after = mb_before
+    log_every = int(tcfg.log_every) if int(tcfg.log_every) > 0 else max(1, max_steps // 6)
 
     graph = None
     graph_micro = None
@@ -344,185 +559,228 @@ def train_torch(
     timed_steps = 0
     interval_active = False
     interval_t0 = 0.0
+    last_completed_step = start_step
 
-    prefetcher = TorchBatchFeeder(tr_src, batch_size, seq_len, device=device)
-    try:
-        for step in range(1, max_steps + 1):
-            alpha = _compute_alpha(step, max_steps, is_v2, getattr(cfg, "use_foldable_ffn", True))
+    if start_step >= max_steps:
+        print(f">>> Resume: Checkpoint zaten step={start_step}/{max_steps} konumunda; yeni eğitim adımı çalıştırılmıyor.", flush=True)
+    else:
+        prefetcher = TorchBatchFeeder(tr_src, batch_size, seq_len, device=device)
+        try:
+            for step in range(start_step + 1, max_steps + 1):
+                alpha = _compute_alpha(step, max_steps, is_v2, getattr(cfg, "use_foldable_ffn", True))
 
-            if alpha == 0.0 and not is_folded:
-                if interval_active:
+                if alpha == 0.0 and not is_folded:
+                    if interval_active:
+                        if device.type == "cuda":
+                            torch.cuda.synchronize()
+                        train_time += time.perf_counter() - interval_t0
+                        interval_active = False
+
+                    if use_cuda_graph:
+                        torch.cuda.synchronize()
+                        graph = None
+                        graph_micro = None
+                        graph_opt = None
+                        opt.set_graph_mode(False)
+
+                    model.set_fold_anneal(0.0)
+                    model.eval()
+                    xb_chk, _ = sample_torch_batch(va_src, min(8, batch_size), seq_len, device=device)
+                    with torch.no_grad():
+                        logits_before, _, _, _ = model(xb_chk, targets=None, use_mtp=False)
+                    model.fold_all()
+                    with torch.no_grad():
+                        logits_after, _, _, _ = model(xb_chk, targets=None, use_mtp=False)
+                        fold_err = (logits_before.float() - logits_after.float()).abs().max().item()
+                    model.train()
+
+                    new_muon, new_adam = split_muon_adam_params(model)
+                    opt.rebuild_params(new_muon, new_adam)
+                    if device.type == "cuda":
+                        torch.cuda.empty_cache()
+
+                    if use_cuda_graph:
+                        eager_steps_left = 2
+
+                    is_folded = True
+                    fold_step = step
+                    params_after = sum(p.numel() for p in model.parameters())
+                    mb_after = sum(p.numel() * p.element_size() for p in model.parameters()) / (1024 ** 2)
+                    print(
+                        f">>> Step {step}: alpha=0.0 -> 3->2 FİZİKSEL KATLAMA! FoldErr={fold_err:.4f} | "
+                        f"Param: {params_before/1e6:.2f}M ({mb_before:.2f}MB) -> {params_after/1e6:.2f}M ({mb_after:.2f}MB) "
+                        f"[-{(1 - params_after/params_before)*100:.1f}%]",
+                        flush=True,
+                    )
+                elif not is_folded:
+                    model.set_fold_anneal(alpha)
+
+                lr_scale = _compute_lr_scale(
+                    step, max_steps, warmup_steps, tcfg.min_lr, tcfg.max_lr,
+                    is_folded, fold_step, tcfg.fold_warmup,
+                )
+                opt.set_lr_scale(lr_scale)
+                model.set_moe_bias_lr(
+                    _compute_moe_bias_lr(step, max_steps, tcfg.moe_bias_lr, tcfg.moe_bias_cooldown_frac)
+                )
+
+                if step > start_step + 4 and not interval_active:
                     if device.type == "cuda":
                         torch.cuda.synchronize()
-                    train_time += time.perf_counter() - interval_t0
-                    interval_active = False
+                    interval_t0 = time.perf_counter()
+                    interval_active = True
 
-                if use_cuda_graph:
-                    torch.cuda.synchronize()
-                    graph = None
-                    graph_micro = None
-                    graph_opt = None
-                    opt.set_graph_mode(False)
+                if grad_accum == 1:
+                    xb, yb = prefetcher.next()
+                    static_xb.copy_(xb, non_blocking=True)
+                    static_yb.copy_(yb, non_blocking=True)
 
-                model.set_fold_anneal(0.0)
-                model.eval()
-                xb_chk, _ = sample_torch_batch(va_src, min(8, batch_size), seq_len, device=device)
-                with torch.no_grad():
-                    logits_before, _, _, _ = model(xb_chk, targets=None, use_mtp=False)
-                model.fold_all()
-                with torch.no_grad():
-                    logits_after, _, _, _ = model(xb_chk, targets=None, use_mtp=False)
-                    fold_err = (logits_before.float() - logits_after.float()).abs().max().item()
-                model.train()
-
-                new_muon, new_adam = split_muon_adam_params(model)
-                opt.rebuild_params(new_muon, new_adam)
-                if device.type == "cuda":
-                    torch.cuda.empty_cache()
-
-                if use_cuda_graph:
-                    eager_steps_left = 2
-
-                is_folded = True
-                fold_step = step
-                params_after = sum(p.numel() for p in model.parameters())
-                mb_after = sum(p.numel() * p.element_size() for p in model.parameters()) / (1024 ** 2)
-                print(
-                    f">>> Step {step}: alpha=0.0 -> 3->2 FİZİKSEL KATLAMA! FoldErr={fold_err:.4f} | "
-                    f"Param: {params_before/1e6:.2f}M ({mb_before:.2f}MB) -> {params_after/1e6:.2f}M ({mb_after:.2f}MB) "
-                    f"[-{(1 - params_after/params_before)*100:.1f}%]",
-                    flush=True,
-                )
-            elif not is_folded:
-                model.set_fold_anneal(alpha)
-
-            lr_scale = _compute_lr_scale(
-                step, max_steps, warmup_steps, tcfg.min_lr, tcfg.max_lr,
-                is_folded, fold_step, tcfg.fold_warmup,
-            )
-            opt.set_lr_scale(lr_scale)
-            model.set_moe_bias_lr(
-                _compute_moe_bias_lr(step, max_steps, tcfg.moe_bias_lr, tcfg.moe_bias_cooldown_frac)
-            )
-
-            if step > 4 and not interval_active:
-                if device.type == "cuda":
-                    torch.cuda.synchronize()
-                interval_t0 = time.perf_counter()
-                interval_active = True
-
-            if grad_accum == 1:
-                xb, yb = prefetcher.next()
-                static_xb.copy_(xb, non_blocking=True)
-                static_yb.copy_(yb, non_blocking=True)
-
-                if not use_cuda_graph:
-                    run_eager_step()
-                elif eager_steps_left > 0:
-                    graph_stream.wait_stream(torch.cuda.current_stream())
-                    with torch.cuda.stream(graph_stream):
+                    if not use_cuda_graph:
                         run_eager_step()
-                    torch.cuda.current_stream().wait_stream(graph_stream)
-                    eager_steps_left -= 1
-                else:
-                    if graph is None:
-                        torch.cuda.synchronize()
-                        opt.set_graph_mode(True)
-                        graph = torch.cuda.CUDAGraph()
-                        with torch.cuda.graph(graph, stream=graph_stream):
-                            run_eager_step()
-                        print(f">>> Step {step}: CUDA Graph yakalandı ({'Katlanmış [F]' if is_folded else '3-Katmanlı [3L]'})!", flush=True)
-                    graph.replay()
-            else:
-                if (not use_cuda_graph) or eager_steps_left > 0:
-                    if use_cuda_graph:
+                    elif eager_steps_left > 0:
                         graph_stream.wait_stream(torch.cuda.current_stream())
-                        ctx = torch.cuda.stream(graph_stream)
-                    else:
-                        ctx = nullcontext()
-                    with ctx:
-                        opt.zero_grad(set_to_none=False)
-                        static_main_loss.zero_()
-                        for _ in range(grad_accum):
-                            xb, yb = prefetcher.next()
-                            static_xb.copy_(xb, non_blocking=True)
-                            static_yb.copy_(yb, non_blocking=True)
-                            run_micro_step()
-                        run_opt_step()
-                    if use_cuda_graph:
+                        with torch.cuda.stream(graph_stream):
+                            run_eager_step()
                         torch.cuda.current_stream().wait_stream(graph_stream)
                         eager_steps_left -= 1
-                else:
-                    if graph_micro is None:
-                        torch.cuda.synchronize()
-                        opt.set_graph_mode(True)
-                        opt.zero_grad(set_to_none=False)
-                        static_main_loss.zero_()
-                        xb, yb = prefetcher.next()
-                        static_xb.copy_(xb, non_blocking=True)
-                        static_yb.copy_(yb, non_blocking=True)
-                        graph_micro = torch.cuda.CUDAGraph()
-                        with torch.cuda.graph(graph_micro, stream=graph_stream):
-                            run_micro_step()
-                        for _ in range(grad_accum - 1):
-                            xb, yb = prefetcher.next()
-                            static_xb.copy_(xb, non_blocking=True)
-                            static_yb.copy_(yb, non_blocking=True)
-                            graph_micro.replay()
-                        for c_blk in (model.cores if is_v2 else [model.core]):
-                            if hasattr(c_blk, "moe") and c_blk.moe._accum_steps > 0:
-                                c_blk.moe._accum_steps *= grad_accum
-                        graph_opt = torch.cuda.CUDAGraph()
-                        with torch.cuda.graph(graph_opt, stream=graph_stream):
-                            run_opt_step()
-                        print(f">>> Step {step}: CUDA Graph yakalandı (GA={grad_accum}, {'Katlanmış [F]' if is_folded else '3-Katmanlı [3L]'})!", flush=True)
                     else:
-                        opt.zero_grad(set_to_none=False)
-                        static_main_loss.zero_()
-                        for _ in range(grad_accum):
+                        if graph is None:
+                            torch.cuda.synchronize()
+                            opt.set_graph_mode(True)
+                            graph = torch.cuda.CUDAGraph()
+                            with torch.cuda.graph(graph, stream=graph_stream):
+                                run_eager_step()
+                            print(f">>> Step {step}: CUDA Graph yakalandı ({'Katlanmış [F]' if is_folded else '3-Katmanlı [3L]'})!", flush=True)
+                        graph.replay()
+                else:
+                    if (not use_cuda_graph) or eager_steps_left > 0:
+                        if use_cuda_graph:
+                            graph_stream.wait_stream(torch.cuda.current_stream())
+                            ctx = torch.cuda.stream(graph_stream)
+                        else:
+                            ctx = nullcontext()
+                        with ctx:
+                            opt.zero_grad(set_to_none=False)
+                            static_main_loss.zero_()
+                            for _ in range(grad_accum):
+                                xb, yb = prefetcher.next()
+                                static_xb.copy_(xb, non_blocking=True)
+                                static_yb.copy_(yb, non_blocking=True)
+                                run_micro_step()
+                            run_opt_step()
+                        if use_cuda_graph:
+                            torch.cuda.current_stream().wait_stream(graph_stream)
+                            eager_steps_left -= 1
+                    else:
+                        if graph_micro is None:
+                            torch.cuda.synchronize()
+                            opt.set_graph_mode(True)
+                            opt.zero_grad(set_to_none=False)
+                            static_main_loss.zero_()
                             xb, yb = prefetcher.next()
                             static_xb.copy_(xb, non_blocking=True)
                             static_yb.copy_(yb, non_blocking=True)
-                            graph_micro.replay()
-                        graph_opt.replay()
+                            graph_micro = torch.cuda.CUDAGraph()
+                            with torch.cuda.graph(graph_micro, stream=graph_stream):
+                                run_micro_step()
+                            for _ in range(grad_accum - 1):
+                                xb, yb = prefetcher.next()
+                                static_xb.copy_(xb, non_blocking=True)
+                                static_yb.copy_(yb, non_blocking=True)
+                                graph_micro.replay()
+                            for c_blk in (model.cores if is_v2 else [model.core]):
+                                if hasattr(c_blk, "moe") and c_blk.moe._accum_steps > 0:
+                                    c_blk.moe._accum_steps *= grad_accum
+                            graph_opt = torch.cuda.CUDAGraph()
+                            with torch.cuda.graph(graph_opt, stream=graph_stream):
+                                run_opt_step()
+                            print(f">>> Step {step}: CUDA Graph yakalandı (GA={grad_accum}, {'Katlanmış [F]' if is_folded else '3-Katmanlı [3L]'})!", flush=True)
+                        else:
+                            opt.zero_grad(set_to_none=False)
+                            static_main_loss.zero_()
+                            for _ in range(grad_accum):
+                                xb, yb = prefetcher.next()
+                                static_xb.copy_(xb, non_blocking=True)
+                                static_yb.copy_(yb, non_blocking=True)
+                                graph_micro.replay()
+                            graph_opt.replay()
 
-            if step > 4:
-                timed_steps += 1
+                last_completed_step = step
+                if step > start_step + 4:
+                    timed_steps += 1
 
-            if step % log_every == 0 or step == 1 or step == max_steps:
-                if interval_active:
-                    if device.type == "cuda":
+                if step % log_every == 0 or step == start_step + 1 or step == max_steps:
+                    if interval_active:
+                        if device.type == "cuda":
+                            torch.cuda.synchronize()
+                        train_time += time.perf_counter() - interval_t0
+                        interval_active = False
+                    elif device.type == "cuda":
                         torch.cuda.synchronize()
-                    train_time += time.perf_counter() - interval_t0
-                    interval_active = False
-                elif device.type == "cuda":
-                    torch.cuda.synchronize()
 
-                bps = (timed_steps * bytes_per_step) / train_time if train_time > 0 else 0.0
-                val_loss, val_bpb, val_ppl, ldiff = evaluate(tcfg.eval_iters)
-                peak_mb = torch.cuda.max_memory_allocated() / (1024 ** 2) if device.type == "cuda" else 0.0
-                fold_tag = "F" if is_folded else "3L"
-                speed_str = f"{bps/1000:5.1f}k B/s" if timed_steps > 0 else " warmup "
-                chunk_log = ""
-                if is_v2:
-                    parts = []
-                    for st_idx, st in enumerate(model.stages):
-                        rate = max(st.last_boundary_rate.item(), 1e-6)
-                        ovf = st.last_overflow_rate.item() * 100.0
-                        prefix = f"S{st_idx + 1}:" if len(model.stages) > 1 else ""
-                        parts.append(f"{prefix}{1.0 / rate:.2f}B(Ovf {ovf:.1f}%)")
-                    cmtp_log = f" | CMTP: {model.last_chunk_mtp_loss.item():.3f}" if cfg.chunk_mtp_weight > 0.0 else ""
-                    chunk_log = f" | Chunk: {'/'.join(parts)}{cmtp_log}"
-                print(
-                    f"Step {step:4d}/{max_steps} [{fold_tag}] | a={alpha:.2f} | TrLoss: {static_main_loss.item():.4f} | "
-                    f"ValLoss: {val_loss:.4f} (BPB {val_bpb:.2f}, PPL {val_ppl:5.2f}){chunk_log} | "
-                    f"LoopDiff: {ldiff:.3f} | {speed_str} | VRAM: {peak_mb:4.0f}MB",
-                    flush=True,
-                )
-    finally:
-        prefetcher.close()
+                    bps = (timed_steps * bytes_per_step) / train_time if train_time > 0 else 0.0
+                    val_loss, val_bpb, val_ppl, ldiff = evaluate(tcfg.eval_iters)
+                    last_val_loss = val_loss
+                    peak_mb = torch.cuda.max_memory_allocated() / (1024 ** 2) if device.type == "cuda" else 0.0
+                    fold_tag = "F" if is_folded else "3L"
+                    speed_str = f"{bps/1000:5.1f}k B/s" if timed_steps > 0 else " warmup "
+                    chunk_log = ""
+                    if is_v2:
+                        parts = []
+                        for st_idx, st in enumerate(model.stages):
+                            rate = max(st.last_boundary_rate.item(), 1e-6)
+                            ovf = st.last_overflow_rate.item() * 100.0
+                            prefix = f"S{st_idx + 1}:" if len(model.stages) > 1 else ""
+                            parts.append(f"{prefix}{1.0 / rate:.2f}B(Ovf {ovf:.1f}%)")
+                        cmtp_log = f" | CMTP: {model.last_chunk_mtp_loss.item():.3f}" if cfg.chunk_mtp_weight > 0.0 else ""
+                        chunk_log = f" | Chunk: {'/'.join(parts)}{cmtp_log}"
+                    tr_l = float(static_main_loss.item())
+                    print(
+                        f"Step {step:4d}/{max_steps} [{fold_tag}] | a={alpha:.2f} | TrLoss: {tr_l:.4f} | "
+                        f"ValLoss: {val_loss:.4f} (BPB {val_bpb:.2f}, PPL {val_ppl:5.2f}){chunk_log} | "
+                        f"LoopDiff: {ldiff:.3f} | {speed_str} | VRAM: {peak_mb:4.0f}MB",
+                        flush=True,
+                    )
+                    moe_stats = _extract_torch_moe_stats()
+                    for m_line in _format_moe_lines(moe_stats):
+                        print(m_line, flush=True)
+                    _append_metrics_jsonl(
+                        tcfg.save_dir,
+                        {
+                            "step": step,
+                            "tr_loss": round(tr_l, 5),
+                            "val_loss": round(val_loss, 5),
+                            "val_bpb": round(val_bpb, 5),
+                            "val_ppl": round(val_ppl, 4),
+                            "bps": round(bps, 1),
+                            "loop_diff": round(ldiff, 4),
+                            "vram_mb": round(peak_mb, 1),
+                            "moe": moe_stats,
+                        },
+                    )
 
-    if not is_folded:
+                if ckpt_save_dir is not None and tcfg.save_every > 0 and step % tcfg.save_every == 0 and step < max_steps:
+                    if interval_active:
+                        if device.type == "cuda":
+                            torch.cuda.synchronize()
+                        train_time += time.perf_counter() - interval_t0
+                        interval_active = False
+                    step_ckpt_path = os.path.join(ckpt_save_dir, f"step_{step:07d}.pt")
+                    latest_ckpt_path = os.path.join(ckpt_save_dir, "latest.pt")
+                    _save_torch_state(step_ckpt_path, step, cur_val_loss=last_val_loss)
+                    _copy_atomic(step_ckpt_path, latest_ckpt_path)
+                    _rotate_step_checkpoints(ckpt_save_dir, "pt", tcfg.keep_last)
+                    print(f">>> Step {step}: Checkpoint kaydedildi -> {step_ckpt_path} (latest güncel)", flush=True)
+        except KeyboardInterrupt:
+            if ckpt_save_dir is not None and last_completed_step > start_step:
+                emerg_path = os.path.join(ckpt_save_dir, "latest.pt")
+                _save_torch_state(emerg_path, last_completed_step, cur_val_loss=last_val_loss)
+                print(f"\n>>> Kesinti: acil checkpoint kaydedildi -> {emerg_path} (step={last_completed_step})", flush=True)
+            raise
+        finally:
+            prefetcher.close()
+
+    if start_step < max_steps and not is_folded:
         model.eval()
         xb_chk, _ = sample_torch_batch(va_src, min(8, batch_size), seq_len, device=device)
         with torch.no_grad():
@@ -531,6 +789,7 @@ def train_torch(
         with torch.no_grad():
             logits_after, _, _, _ = model(xb_chk, targets=None, use_mtp=False)
             fold_err = (logits_before.float() - logits_after.float()).abs().max().item()
+        is_folded = True
         params_after = sum(p.numel() for p in model.parameters())
         mb_after = sum(p.numel() * p.element_size() for p in model.parameters()) / (1024 ** 2)
 
@@ -541,28 +800,29 @@ def train_torch(
     print(f"Parametreler : {params_before/1e6:.2f}M ({mb_before:.2f} MB)  -->  {params_after/1e6:.2f}M ({mb_after:.2f} MB)  [-{(1 - params_after/params_before)*100:.1f}%]")
     print(f"Katlanmış Final Val: Loss={val_loss:.4f} | BPB={val_bpb:.2f} | PPL={val_ppl:.2f} | Tur1-Tur2 Farkı={ldiff:.3f}")
     steady_bps = (timed_steps * bytes_per_step) / train_time if train_time > 0 else 0.0
-    print(f"Saf Eğitim Hızı (Step 5..{max_steps}): {steady_bps/1000:.1f}k B/s ({train_time:.2f}s / {timed_steps} step)")
+    steady_start = start_step + 5
+    print(f"Saf Eğitim Hızı (Step {steady_start}..{max_steps}): {steady_bps/1000:.1f}k B/s ({train_time:.2f}s / {timed_steps} step)")
+    for m_line in _format_moe_lines(_extract_torch_moe_stats()):
+        print(m_line)
     print(f"MoE Dynamic Bias: {[round(b, 3) for b in model.core.moe.expert_bias.tolist()]}")
     load_pct = [round(v / float(cfg.top_k) * 100.0, 1) for v in model.core.moe.last_expert_load.tolist()]
     print(f"MoE Uzman Yükü  : {load_pct}  (İdeal = %{100.0/cfg.num_experts:.1f} her uzman)")
 
     if tcfg.ckpt is not None:
         ckpt_path = tcfg.ckpt
+    elif tcfg.save_dir is not None:
+        ckpt_path = os.path.join(tcfg.save_dir, "final.pt")
     elif is_v2:
         cmtp_suf = "" if cfg.chunk_mtp_weight > 0.0 else "_nocmtp"
         ckpt_path = f"tai_slm_v2_bf16_folded{cmtp_suf}.pt" if seq_len == 512 else f"tai_slm_v2_bf16_folded_{seq_len}b{cmtp_suf}.pt"
     else:
         ckpt_path = "tai_slm_bf16_folded.pt" if tcfg.patch_size == 16 else f"tai_slm_bf16_folded_p{tcfg.patch_size}.pt"
-    ckpt_dir = os.path.dirname(os.path.abspath(ckpt_path))
-    if ckpt_dir:
-        os.makedirs(ckpt_dir, exist_ok=True)
-    torch.save({
-        "arch": tcfg.model,
-        "model": model.state_dict(),
-        "folded": True,
-        "dataset": tcfg.data,
-        "config": cfg.to_dict(),
-    }, ckpt_path)
+    if start_step < max_steps or not os.path.isfile(ckpt_path):
+        _save_torch_state(ckpt_path, last_completed_step, cur_val_loss=val_loss)
+    if ckpt_save_dir is not None and start_step < max_steps:
+        latest_ckpt_path = os.path.join(ckpt_save_dir, "latest.pt")
+        if os.path.abspath(ckpt_path) != os.path.abspath(latest_ckpt_path):
+            _copy_atomic(ckpt_path, latest_ckpt_path)
 
     if tcfg.gen_bytes > 0:
         idx = torch.tensor([list(b"Once upon a time, there was a little ")], dtype=torch.long, device=device)
@@ -598,8 +858,9 @@ def train_jax(
         count_params_jax,
         generate_jax,
         detect_jax_fp8_mode,
+        _coerce_cfg,
     )
-    from .ckpt_convert import save_jax_checkpoint
+    from .ckpt_convert import save_jax_checkpoint, load_jax_checkpoint
 
     def _walk_count_muon_adam(p_tree):
         n_m, n_a = 0, 0
@@ -620,6 +881,22 @@ def train_jax(
 
     def _model_bytes_mb(p_tree) -> float:
         return sum(int(x.size) * np.dtype(x.dtype).itemsize for x in jax.tree_util.tree_leaves(p_tree)) / (1024 ** 2)
+
+    def _serialize_jax_key(k) -> dict:
+        is_typed = not jnp.issubdtype(k.dtype, jnp.unsignedinteger)
+        raw = jax.random.key_data(k) if is_typed else k
+        return {
+            "data": [int(x) for x in np.asarray(jax.device_get(raw), dtype=np.uint32).ravel().tolist()],
+            "typed": bool(is_typed),
+        }
+
+    def _deserialize_jax_key(meta_k, fallback_seed: int):
+        if isinstance(meta_k, dict) and meta_k.get("data"):
+            u32 = jnp.asarray(meta_k["data"], dtype=jnp.uint32)
+            return jax.random.wrap_key_data(u32) if meta_k.get("typed", False) else u32
+        if isinstance(meta_k, (list, tuple)) and meta_k:
+            return jnp.asarray(meta_k, dtype=jnp.uint32)
+        return jax.random.PRNGKey(fallback_seed)
 
     is_v2 = tcfg.model == "v2"
     tr_src, va_src, data_desc = _resolve_sources(tcfg, train_source, val_source)
@@ -671,13 +948,42 @@ def train_jax(
             mtp_depth=3,
         )
 
+    resume_path = _resolve_resume_path(tcfg, "npz")
+    ckpt_save_dir = tcfg.save_dir
+    if ckpt_save_dir is None and tcfg.save_every > 0:
+        ckpt_save_dir = os.path.dirname(os.path.abspath(tcfg.ckpt)) if tcfg.ckpt else "checkpoints"
+
     key = jax.random.PRNGKey(tcfg.seed)
     key, init_key = jax.random.split(key)
-    (params, state), cfg = init_jax_model(tcfg.model, cfg_in, init_key, dtype=jnp.bfloat16)
-    opt_state = init_muon_hybrid_state(params)
+    start_step = 0
+    fold_step = None
+    fold_err = 0.0
+    last_val_loss = None
+
+    if resume_path is not None:
+        jckpt = load_jax_checkpoint(resume_path)
+        cfg = _coerce_cfg(tcfg.model, jckpt["config"])
+        params = jax.device_put(jckpt["params"])
+        state = jax.device_put(jckpt["state"])
+        opt_state = jax.device_put(jckpt["opt_state"]) if jckpt.get("opt_state") is not None else init_muon_hybrid_state(params)
+        ts = jckpt.get("train_state") or {}
+        start_step = int(ts.get("step", int(jax.device_get(opt_state["step"]))))
+        is_folded = bool(jckpt.get("folded", False)) or bool(is_v2 and not cfg.use_foldable_ffn)
+        fold_step = ts.get("fold_step", None)
+        fold_err = float(ts.get("fold_err", 0.0))
+        last_val_loss = ts.get("val_loss", None)
+        key = _deserialize_jax_key(ts.get("jax_key"), tcfg.seed)
+        if ts.get("data_state") and hasattr(tr_src, "load_state_dict"):
+            tr_src.load_state_dict(ts["data_state"])
+    else:
+        (params, state), cfg = init_jax_model(tcfg.model, cfg_in, init_key, dtype=jnp.bfloat16)
+        opt_state = init_muon_hybrid_state(params)
+        is_folded = bool(is_v2 and (not cfg.use_foldable_ffn))
 
     params_before = count_params_jax(params)
     mb_before = _model_bytes_mb(params)
+    params_after = params_before
+    mb_after = mb_before
     n_muon, n_adam = _walk_count_muon_adam(params)
 
     devs = jax.devices()
@@ -710,7 +1016,9 @@ def train_jax(
     jit_phase = "Tek-Fazlı @jax.jit (Baştan 2L [F])" if (is_v2 and not cfg.use_foldable_ffn) else "2-Fazlı @jax.jit"
     ga_str = f" | GA: {grad_accum} (Eff: {batch_size * seq_len * grad_accum // 1024}KB/step)" if grad_accum > 1 else ""
     fp8_str = f" | FP8: {fp8_mode}" if use_fp8 else ""
-    print(f"Optimizer    : JAX BF16SRMuonHybrid (SR=ON) | {jit_phase}{fp8_str}{ga_str} | Steps: {max_steps}")
+    ckpt_str = f" | SaveEvery: {tcfg.save_every} ({ckpt_save_dir})" if (ckpt_save_dir and tcfg.save_every > 0) else (f" | SaveDir: {ckpt_save_dir}" if ckpt_save_dir else "")
+    res_str = f" | Resume: {resume_path} (step {start_step})" if resume_path else ""
+    print(f"Optimizer    : JAX BF16SRMuonHybrid (SR=ON) | {jit_phase}{fp8_str}{ga_str}{ckpt_str}{res_str} | Steps: {max_steps}")
     print("-" * 98, flush=True)
 
     @jax.jit
@@ -797,111 +1105,180 @@ def train_jax(
         mean_loss = sum(losses) / len(losses)
         return mean_loss, mean_loss / math.log(2.0), math.exp(min(mean_loss, 20.0)), (sum(ldiffs) / len(ldiffs) if ldiffs else 0.0)
 
+    def _extract_jax_moe_stats(s_dict):
+        if is_v2:
+            cores_s = [s_dict["backbone"]["core"]["moe"]]
+            if "extra_cores" in s_dict["backbone"]:
+                ex = s_dict["backbone"]["extra_cores"]
+                cores_s.extend(ex[str(i)]["moe"] for i in range(len(ex)))
+        else:
+            cores_s = [s_dict["core"]["moe"]]
+        loads = [np.asarray(jax.device_get(m["last_expert_load"])).tolist() for m in cores_s]
+        biases = [np.asarray(jax.device_get(m["expert_bias"])).tolist() for m in cores_s]
+        return _compute_moe_stats(loads, biases, cfg.top_k, cfg.num_experts)
+
+    def _save_jax_state(path: str, cur_step: int, cur_val_loss=None) -> None:
+        jax.block_until_ready((params, state, opt_state))
+        t_state = {
+            "step": int(cur_step),
+            "fold_step": fold_step,
+            "fold_err": float(fold_err),
+            "jax_key": _serialize_jax_key(key),
+            "data_state": tr_src.state_dict() if hasattr(tr_src, "state_dict") else {},
+            "val_loss": float(cur_val_loss) if cur_val_loss is not None else None,
+        }
+        save_jax_checkpoint(
+            path,
+            arch=tcfg.model,
+            cfg=cfg,
+            params=params,
+            state=state,
+            folded=bool(is_folded),
+            dataset=tcfg.data,
+            opt_state=opt_state,
+            train_state=t_state,
+        )
+
     bytes_per_step = batch_size * seq_len * grad_accum
     warmup_steps = min(60, max(1, max_steps // 10))
-    log_every = max(1, max_steps // 6)
-
-    is_folded = bool(is_v2 and (not cfg.use_foldable_ffn))
-    fold_step = None
-    fold_err = 0.0
-    params_after = params_before
-    mb_after = mb_before
+    log_every = int(tcfg.log_every) if int(tcfg.log_every) > 0 else max(1, max_steps // 6)
 
     train_time = 0.0
     timed_steps = 0
     interval_active = False
     interval_t0 = 0.0
+    last_completed_step = start_step
 
-    prefetcher = JaxBatchFeeder(tr_src, batch_size, seq_len, grad_accum=grad_accum)
-    try:
-        for step in range(1, max_steps + 1):
-            alpha = _compute_alpha(step, max_steps, is_v2, getattr(cfg, "use_foldable_ffn", True))
+    if start_step >= max_steps:
+        print(f">>> Resume: Checkpoint zaten step={start_step}/{max_steps} konumunda; yeni eğitim adımı çalıştırılmıyor.", flush=True)
+    else:
+        prefetcher = JaxBatchFeeder(tr_src, batch_size, seq_len, grad_accum=grad_accum)
+        try:
+            for step in range(start_step + 1, max_steps + 1):
+                alpha = _compute_alpha(step, max_steps, is_v2, getattr(cfg, "use_foldable_ffn", True))
 
-            if alpha == 0.0 and not is_folded:
-                if interval_active:
-                    jax.block_until_ready(params)
-                    train_time += time.perf_counter() - interval_t0
-                    interval_active = False
+                if alpha == 0.0 and not is_folded:
+                    if interval_active:
+                        jax.block_until_ready(params)
+                        train_time += time.perf_counter() - interval_t0
+                        interval_active = False
 
-                x_chk, _ = sample_jax_batch(va_src, min(4, batch_size), seq_len)
-                zero_a = jnp.asarray(0.0, dtype=jnp.float32)
-                log_before = jit_logits(params, state, x_chk, zero_a)
-                params, opt_state = fold_params_and_opt(params, opt_state)
-                log_after = jit_logits(params, state, x_chk, zero_a)
-                fold_err = float(jnp.max(jnp.abs(log_before.astype(jnp.float32) - log_after.astype(jnp.float32))))
+                    x_chk, _ = sample_jax_batch(va_src, min(4, batch_size), seq_len)
+                    zero_a = jnp.asarray(0.0, dtype=jnp.float32)
+                    log_before = jit_logits(params, state, x_chk, zero_a)
+                    params, opt_state = fold_params_and_opt(params, opt_state)
+                    log_after = jit_logits(params, state, x_chk, zero_a)
+                    fold_err = float(jnp.max(jnp.abs(log_before.astype(jnp.float32) - log_after.astype(jnp.float32))))
 
-                is_folded = True
-                fold_step = step
-                params_after = count_params_jax(params)
-                mb_after = _model_bytes_mb(params)
-                print(
-                    f">>> Step {step}: alpha=0.0 -> 3->2 FİZİKSEL KATLAMA! FoldErr={fold_err:.4f} | "
-                    f"Param: {params_before/1e6:.2f}M ({mb_before:.2f}MB) -> {params_after/1e6:.2f}M ({mb_after:.2f}MB) "
-                    f"[-{(1 - params_after/params_before)*100:.1f}%]",
-                    flush=True,
+                    is_folded = True
+                    fold_step = step
+                    params_after = count_params_jax(params)
+                    mb_after = _model_bytes_mb(params)
+                    print(
+                        f">>> Step {step}: alpha=0.0 -> 3->2 FİZİKSEL KATLAMA! FoldErr={fold_err:.4f} | "
+                        f"Param: {params_before/1e6:.2f}M ({mb_before:.2f}MB) -> {params_after/1e6:.2f}M ({mb_after:.2f}MB) "
+                        f"[-{(1 - params_after/params_before)*100:.1f}%]",
+                        flush=True,
+                    )
+
+                lr_scale = _compute_lr_scale(
+                    step, max_steps, warmup_steps, tcfg.min_lr, tcfg.max_lr,
+                    is_folded, fold_step, tcfg.fold_warmup,
+                )
+                bias_lr = _compute_moe_bias_lr(
+                    step, max_steps, tcfg.moe_bias_lr, tcfg.moe_bias_cooldown_frac
                 )
 
-            lr_scale = _compute_lr_scale(
-                step, max_steps, warmup_steps, tcfg.min_lr, tcfg.max_lr,
-                is_folded, fold_step, tcfg.fold_warmup,
-            )
-            bias_lr = _compute_moe_bias_lr(
-                step, max_steps, tcfg.moe_bias_lr, tcfg.moe_bias_cooldown_frac
-            )
+                xb, yb = prefetcher.next()
+                key, step_key = jax.random.split(key)
 
-            xb, yb = prefetcher.next()
-            key, step_key = jax.random.split(key)
+                if step > start_step + 2 and not interval_active:
+                    interval_t0 = time.perf_counter()
+                    interval_active = True
 
-            if step > 2 and not interval_active:
-                interval_t0 = time.perf_counter()
-                interval_active = True
-
-            params, state, opt_state, main_loss, aux = jit_train_step(
-                params, state, opt_state, xb, yb,
-                jnp.asarray(alpha, dtype=jnp.float32),
-                jnp.asarray(lr_scale, dtype=jnp.float32),
-                jnp.asarray(bias_lr, dtype=jnp.float32),
-                step_key,
-            )
-            if step in (1, fold_step):
-                jax.block_until_ready(main_loss)
-
-            if step > 2:
-                timed_steps += 1
-
-            if step % log_every == 0 or step == 1 or step == max_steps:
-                jax.block_until_ready(main_loss)
-                if interval_active:
-                    train_time += time.perf_counter() - interval_t0
-                    interval_active = False
-
-                last_main_loss = float(main_loss)
-                last_stage_stats = aux["stage_stats"]
-                bps = (timed_steps * bytes_per_step) / train_time if train_time > 0 else 0.0
-                val_loss, val_bpb, val_ppl, ldiff = evaluate(params, state, alpha, tcfg.eval_iters)
-                fold_tag = "F" if is_folded else "3L"
-                speed_str = f"{bps/1000:5.1f}k B/s" if timed_steps > 0 else " compile "
-                chunk_log = ""
-                if is_v2 and len(last_stage_stats) > 0:
-                    parts = []
-                    for idx_s, (f_r, ov_r, _) in enumerate(last_stage_stats):
-                        rate = max(float(f_r), 1e-6)
-                        ovf = float(ov_r) * 100.0
-                        prefix = f"S{idx_s+1}:" if len(last_stage_stats) > 1 else ""
-                        parts.append(f"{prefix}{1.0/rate:.2f}B(Ovf {ovf:.1f}%)")
-                    cmtp_log = f" | CMTP: {float(aux['chunk_mtp_loss']):.3f}" if cfg.chunk_mtp_weight > 0.0 else ""
-                    chunk_log = f" | Chunk: {'/'.join(parts)}{cmtp_log}"
-                print(
-                    f"Step {step:4d}/{max_steps} [{fold_tag}] | a={alpha:.2f} | TrLoss: {last_main_loss:.4f} | "
-                    f"ValLoss: {val_loss:.4f} (BPB {val_bpb:.2f}, PPL {val_ppl:5.2f}){chunk_log} | "
-                    f"LoopDiff: {ldiff:.3f} | {speed_str}",
-                    flush=True,
+                params, state, opt_state, main_loss, aux = jit_train_step(
+                    params, state, opt_state, xb, yb,
+                    jnp.asarray(alpha, dtype=jnp.float32),
+                    jnp.asarray(lr_scale, dtype=jnp.float32),
+                    jnp.asarray(bias_lr, dtype=jnp.float32),
+                    step_key,
                 )
-    finally:
-        prefetcher.close()
+                if step in (start_step + 1, fold_step):
+                    jax.block_until_ready(main_loss)
 
-    if not is_folded:
+                last_completed_step = step
+                if step > start_step + 2:
+                    timed_steps += 1
+
+                if step % log_every == 0 or step == start_step + 1 or step == max_steps:
+                    jax.block_until_ready(main_loss)
+                    if interval_active:
+                        train_time += time.perf_counter() - interval_t0
+                        interval_active = False
+
+                    last_main_loss = float(main_loss)
+                    last_stage_stats = aux["stage_stats"]
+                    bps = (timed_steps * bytes_per_step) / train_time if train_time > 0 else 0.0
+                    val_loss, val_bpb, val_ppl, ldiff = evaluate(params, state, alpha, tcfg.eval_iters)
+                    last_val_loss = val_loss
+                    fold_tag = "F" if is_folded else "3L"
+                    speed_str = f"{bps/1000:5.1f}k B/s" if timed_steps > 0 else " compile "
+                    chunk_log = ""
+                    if is_v2 and len(last_stage_stats) > 0:
+                        parts = []
+                        for idx_s, (f_r, ov_r, _) in enumerate(last_stage_stats):
+                            rate = max(float(f_r), 1e-6)
+                            ovf = float(ov_r) * 100.0
+                            prefix = f"S{idx_s+1}:" if len(last_stage_stats) > 1 else ""
+                            parts.append(f"{prefix}{1.0/rate:.2f}B(Ovf {ovf:.1f}%)")
+                        cmtp_log = f" | CMTP: {float(aux['chunk_mtp_loss']):.3f}" if cfg.chunk_mtp_weight > 0.0 else ""
+                        chunk_log = f" | Chunk: {'/'.join(parts)}{cmtp_log}"
+                    print(
+                        f"Step {step:4d}/{max_steps} [{fold_tag}] | a={alpha:.2f} | TrLoss: {last_main_loss:.4f} | "
+                        f"ValLoss: {val_loss:.4f} (BPB {val_bpb:.2f}, PPL {val_ppl:5.2f}){chunk_log} | "
+                        f"LoopDiff: {ldiff:.3f} | {speed_str}",
+                        flush=True,
+                    )
+                    moe_stats = _extract_jax_moe_stats(state)
+                    for m_line in _format_moe_lines(moe_stats):
+                        print(m_line, flush=True)
+                    _append_metrics_jsonl(
+                        tcfg.save_dir,
+                        {
+                            "step": step,
+                            "tr_loss": round(last_main_loss, 5),
+                            "val_loss": round(val_loss, 5),
+                            "val_bpb": round(val_bpb, 5),
+                            "val_ppl": round(val_ppl, 4),
+                            "bps": round(bps, 1),
+                            "loop_diff": round(ldiff, 4),
+                            "moe": moe_stats,
+                        },
+                    )
+
+                if ckpt_save_dir is not None and tcfg.save_every > 0 and step % tcfg.save_every == 0 and step < max_steps:
+                    if interval_active:
+                        jax.block_until_ready(params)
+                        train_time += time.perf_counter() - interval_t0
+                        interval_active = False
+                    step_ckpt_path = os.path.join(ckpt_save_dir, f"step_{step:07d}.npz")
+                    latest_ckpt_path = os.path.join(ckpt_save_dir, "latest.npz")
+                    _save_jax_state(step_ckpt_path, step, cur_val_loss=last_val_loss)
+                    _copy_atomic(step_ckpt_path, latest_ckpt_path)
+                    _rotate_step_checkpoints(ckpt_save_dir, "npz", tcfg.keep_last)
+                    print(f">>> Step {step}: Checkpoint kaydedildi -> {step_ckpt_path} (latest güncel)", flush=True)
+        except KeyboardInterrupt:
+            if ckpt_save_dir is not None and last_completed_step > start_step:
+                emerg_path = os.path.join(ckpt_save_dir, "latest.npz")
+                _save_jax_state(emerg_path, last_completed_step, cur_val_loss=last_val_loss)
+                print(f"\n>>> Kesinti: acil checkpoint kaydedildi -> {emerg_path} (step={last_completed_step})", flush=True)
+            raise
+        finally:
+            prefetcher.close()
+
+    if start_step < max_steps and not is_folded:
         params, opt_state = fold_params_and_opt(params, opt_state)
+        is_folded = True
         params_after = count_params_jax(params)
         mb_after = _model_bytes_mb(params)
 
@@ -912,15 +1289,28 @@ def train_jax(
     print(f"Parametreler : {params_before/1e6:.2f}M ({mb_before:.2f} MB)  -->  {params_after/1e6:.2f}M ({mb_after:.2f} MB)  [-{(1 - params_after/params_before)*100:.1f}%]")
     print(f"Katlanmış Final Val: Loss={val_loss:.4f} | BPB={val_bpb:.2f} | PPL={val_ppl:.2f} | Tur1-Tur2 Farkı={ldiff:.3f}")
     steady_bps = (timed_steps * bytes_per_step) / train_time if train_time > 0 else 0.0
-    print(f"Saf Eğitim Hızı (Step 3..{max_steps}): {steady_bps/1000:.1f}k B/s ({train_time:.2f}s / {timed_steps} step)")
+    steady_start = start_step + 3
+    print(f"Saf Eğitim Hızı (Step {steady_start}..{max_steps}): {steady_bps/1000:.1f}k B/s ({train_time:.2f}s / {timed_steps} step)")
 
+    for m_line in _format_moe_lines(_extract_jax_moe_stats(state)):
+        print(m_line)
     moe_s = state["backbone"]["core"]["moe"] if is_v2 else state["core"]["moe"]
     print(f"MoE Dynamic Bias: {[round(float(b), 3) for b in jax.device_get(moe_s['expert_bias'])]}")
     load_pct = [round(float(v) / float(cfg.top_k) * 100.0, 1) for v in jax.device_get(moe_s["last_expert_load"])]
     print(f"MoE Uzman Yükü  : {load_pct}  (İdeal = %{100.0/cfg.num_experts:.1f} her uzman)")
 
-    ckpt_path = tcfg.ckpt or f"tai_slm_{tcfg.model}_jax_folded.npz"
-    save_jax_checkpoint(ckpt_path, arch=tcfg.model, cfg=cfg, params=params, state=state, folded=True, dataset=tcfg.data)
+    if tcfg.ckpt is not None:
+        ckpt_path = tcfg.ckpt
+    elif tcfg.save_dir is not None:
+        ckpt_path = os.path.join(tcfg.save_dir, "final.npz")
+    else:
+        ckpt_path = f"tai_slm_{tcfg.model}_jax_folded.npz"
+    if start_step < max_steps or not os.path.isfile(ckpt_path):
+        _save_jax_state(ckpt_path, last_completed_step, cur_val_loss=val_loss)
+    if ckpt_save_dir is not None and start_step < max_steps:
+        latest_ckpt_path = os.path.join(ckpt_save_dir, "latest.npz")
+        if os.path.abspath(ckpt_path) != os.path.abspath(latest_ckpt_path):
+            _copy_atomic(ckpt_path, latest_ckpt_path)
     print(f"Kaydedildi   : {ckpt_path}")
 
     if tcfg.gen_bytes > 0:

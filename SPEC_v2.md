@@ -193,6 +193,7 @@ Triton'da birleşik `triton_causal_ema_scan` (adjoint backward ile), JAX'ta $O(\
   - **Besleyiciler (`BatchFeeder`):** `TorchBatchFeeder` (pinned `uint8` halka tamponu + CUDA Event) ve `JaxBatchFeeder` (`jax.device_put` + `grad_accum`).
 * **Birleşik Eğitim Motoru ([tai_slm/trainer.py](tai_slm/trainer.py) & [scripts/train_pretrain.py](scripts/train_pretrain.py)):**
   - Tek API (`TrainConfig` + `train(cfg, train_source=..., val_source=...)`) ve tek CLI (`--backend auto|torch|jax --model v1|v2 --grad-accum N`, opsiyonel `--hf-dataset` & `--eos-bytes`).
+  - **Colab / Drive Güvenli Tam Durum Checkpointing & Canlı MoE Loglama (`--save-dir`, `--save-every`, `--keep-last`, `--resume auto|<yol>`, `--log-every`):** Model ağırlıklarıyla birlikte Muon `buf` + AdamW `m`/`v` (FP32 korumalı) durumlarını, adım sayacını, katlama durumunu (`folded`), MoE `expert_bias`/`last_expert_load`, RNG durumlarını ve veri imlecini (`Memmap`/`Stream`/`HuggingFace` `skip`) atomik (`.tmp` + `fsync` + `os.replace`) yazar ve rotasyonla saklar; her log adımında çekirdek bazlı uzman yük yüzdeleri, dengesizlik oranı (`max/ideal`), Shannon entropisi (`H`), ölü uzman sayısı ve bias aralığı yazdırılır + `<save-dir>/metrics.jsonl` dosyasına eklenir.
 * **Çift Yönlü Checkpoint Çevirici ([tai_slm/ckpt_convert.py](tai_slm/ckpt_convert.py)):**
   - JAX `.npz` (`uint16` ham BF16 bitleri + `fp4_qad` meta) ↔ PyTorch `.pt` (`strict=True`, `w_diff = 0.0`).
 * **4-Bit QAD Damıtma ([scripts/train_fp4_qad.py](scripts/train_fp4_qad.py)):**

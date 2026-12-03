@@ -62,6 +62,8 @@ def save_jax_checkpoint(
     folded: bool = True,
     dataset: str = "",
     fp4_qad: bool = False,
+    opt_state: dict = None,
+    train_state: dict = None,
 ):
     cfg_obj = _coerce_cfg(arch, cfg)
     flat_p = _flatten_tree(params)
@@ -71,6 +73,7 @@ def save_jax_checkpoint(
     bf16_keys = []
     param_keys = []
     state_keys = []
+    opt_keys = []
 
     for k, v in flat_p.items():
         np_arr, is_b16 = _jax_to_np_serializable(v)
@@ -86,6 +89,17 @@ def save_jax_checkpoint(
         if is_b16:
             bf16_keys.append(f"state::{k}")
 
+    opt_step = None
+    if opt_state is not None:
+        opt_step = int(jax.device_get(opt_state["step"]))
+        flat_o = _flatten_tree(opt_state["pstate"])
+        for k, v in flat_o.items():
+            np_arr, is_b16 = _jax_to_np_serializable(v)
+            arrays[f"opt::{k}"] = np_arr
+            opt_keys.append(k)
+            if is_b16:
+                bf16_keys.append(f"opt::{k}")
+
     meta = {
         "arch": "v2" if str(arch).lower().strip() in ("v2", "v2.0", "2") else "v1",
         "config": cfg_obj.to_dict(),
@@ -96,28 +110,60 @@ def save_jax_checkpoint(
         "state_keys": state_keys,
         "bf16_keys": bf16_keys,
     }
+    if opt_state is not None:
+        meta["opt_step"] = opt_step
+        meta["opt_keys"] = opt_keys
+    if train_state is not None:
+        meta["train_state"] = train_state
+
     arrays["__meta__"] = np.frombuffer(json.dumps(meta).encode("utf-8"), dtype=np.uint8)
 
-    out_dir = os.path.dirname(os.path.abspath(path))
+    abs_path = os.path.abspath(path)
+    out_dir = os.path.dirname(abs_path)
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
-    np.savez(path, **arrays)
+    tmp_path = f"{abs_path}.tmp"
+    try:
+        with open(tmp_path, "wb") as f:
+            np.savez(f, **arrays)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def load_jax_checkpoint(path: str):
-    data = np.load(path, allow_pickle=False)
-    meta = json.loads(bytes(data["__meta__"].tolist()).decode("utf-8"))
-    bf16_set = set(meta.get("bf16_keys", []))
+    load_path = path if os.path.exists(path) or not os.path.exists(f"{path}.npz") else f"{path}.npz"
+    with np.load(load_path, allow_pickle=False) as data:
+        meta = json.loads(bytes(data["__meta__"].tolist()).decode("utf-8"))
+        bf16_set = set(meta.get("bf16_keys", []))
 
-    flat_p = {}
-    for k in meta["param_keys"]:
-        store_k = f"param::{k}"
-        flat_p[k] = _np_to_jax(data[store_k], store_k in bf16_set)
+        flat_p = {}
+        for k in meta["param_keys"]:
+            store_k = f"param::{k}"
+            flat_p[k] = _np_to_jax(data[store_k], store_k in bf16_set)
 
-    flat_s = {}
-    for k in meta["state_keys"]:
-        store_k = f"state::{k}"
-        flat_s[k] = _np_to_jax(data[store_k], store_k in bf16_set)
+        flat_s = {}
+        for k in meta["state_keys"]:
+            store_k = f"state::{k}"
+            flat_s[k] = _np_to_jax(data[store_k], store_k in bf16_set)
+
+        opt_state = None
+        if "opt_keys" in meta:
+            flat_o = {}
+            for k in meta["opt_keys"]:
+                store_k = f"opt::{k}"
+                flat_o[k] = _np_to_jax(data[store_k], store_k in bf16_set)
+            opt_state = {
+                "step": jnp.asarray(int(meta.get("opt_step", 0)), dtype=jnp.int32),
+                "pstate": _unflatten_tree(flat_o),
+            }
 
     arch = meta["arch"]
     cfg = _coerce_cfg(arch, meta["config"])
@@ -129,6 +175,8 @@ def load_jax_checkpoint(path: str):
         "folded": meta.get("folded", False),
         "dataset": meta.get("dataset", ""),
         "fp4_qad": meta.get("fp4_qad", False),
+        "opt_state": opt_state,
+        "train_state": meta.get("train_state"),
     }
 
 

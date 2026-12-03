@@ -75,6 +75,12 @@ def parse_args():
     p.add_argument("--grad-checkpoint", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--fp8", choices=["auto", "on", "off", "emulate"], default="auto",
                    help="Donanım-algılamalı Rowwise FP8 eğitim (auto: SM>=8.9 & TPU v5e+/v6e'de aktif, RTX 3050'de BF16)")
+    # Colab / Drive Checkpoint & Loglama
+    p.add_argument("--save-dir", type=str, default=None, help="Ara/son checkpoint ve metrics.jsonl klasörü (ör. Google Drive yolu)")
+    p.add_argument("--save-every", type=int, default=0, help="Her N adımda optimizer+momentum dahil tam checkpoint al (0=kapalı)")
+    p.add_argument("--keep-last", type=int, default=3, help="Diskte saklanacak en son step_*.pt/.npz sayısı (<=0: hepsini tut)")
+    p.add_argument("--resume", type=str, default=None, help="Eğitime devam edilecek checkpoint yolu veya 'auto' (<save-dir>/latest.*)")
+    p.add_argument("--log-every", type=int, default=0, help="Değerlendirme, MoE yük dağılımı ve JSONL log aralığı (0=steps//6)")
     a = p.parse_args()
     cfg = TrainConfig(
         backend=a.backend,
@@ -116,6 +122,11 @@ def parse_args():
         moe_bias_cooldown_frac=a.moe_bias_cooldown,
         grad_checkpoint=a.grad_checkpoint,
         fp8=a.fp8,
+        save_dir=a.save_dir,
+        save_every=a.save_every,
+        keep_last=a.keep_last,
+        resume=a.resume,
+        log_every=a.log_every,
     )
     train_src, val_src = None, None
     if a.hf_dataset:

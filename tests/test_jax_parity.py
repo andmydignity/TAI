@@ -834,7 +834,86 @@ def test_jax_fp8_rowwise_training():
             )
             assert np.isfinite(res["val_loss"])
     print("  E2E train(..., fp8='emulate') Torch & JAX: OK!\n")
-    print("TÜM JAX PARİTE, STREAMING CACHE, FP4 QAD, ROWWISE FP8 VE CHECKPOINT TESTLERİ BAŞARIYLA GEÇTİ!")
+
+
+def test_eos_document_flush_isolation():
+    print("=== 8. TEST: EOS (\\x00) Doküman İzolasyonu / Context Flush (PyTorch & JAX, 1-Stage & 2-Stage) ===")
+    rng = np.random.default_rng(2026)
+    B, S = 2, 128
+    # Non-EOS random bytes [1..255], ardından belirgin EOS=0 sınırları:
+    # Satır 0: Doc1 [0..62], EOS=0 @63, Doc2 [64..127]
+    # Satır 1: Doc1 [0..30], EOS=0 @31, Doc2 [32..84], EOS=0 @85, Doc3 [86..127]
+    base = rng.integers(1, 256, size=(B, S), dtype=np.int64)
+    base[0, 63] = 0
+    base[1, 31] = 0
+    base[1, 85] = 0
+
+    alt = base.copy()
+    alt[0, :63] = rng.integers(1, 256, size=(63,), dtype=np.int64)
+    alt[1, :31] = rng.integers(1, 256, size=(31,), dtype=np.int64)
+    alt[1, 32:85] = rng.integers(1, 256, size=(53,), dtype=np.int64)
+
+    tgt = rng.integers(1, 256, size=(B, S), dtype=np.int64)
+    tgt_mut_eos = tgt.copy()
+    tgt_mut_eos[0, 63] = (tgt[0, 63] + 77) % 255 + 1
+    tgt_mut_eos[1, 31] = (tgt[1, 31] + 55) % 255 + 1
+    tgt_mut_eos[1, 85] = (tgt[1, 85] + 33) % 255 + 1
+
+    for label, kw in [
+        ("v2_1stage ", dict(vocab_size=256, seq_len=S, target_ratios=(4.0,), cap_factor=2.0, d_local=64, d_global=64, n_heads=4, d_expert=128, num_experts=4, top_k=2, num_loops=2, mtp_depth=3, eos_id=0)),
+        ("v2_2st_gqa", dict(vocab_size=256, seq_len=S, target_ratios=(2.0, 2.0), cap_factor=2.5, d_local=64, d_global=64, n_heads=8, n_kv_heads=2, use_qk_norm=True, swa_window=16, num_core_layers=2, num_global_layers=4, d_expert=128, num_experts=4, top_k=2, num_loops=2, mtp_depth=3, eos_id=0)),
+    ]:
+        torch.manual_seed(77)
+        pt_m = build_model("v2", kw).to("cpu").eval()
+        j_cfg = JaxV2Config(**kw)
+        jp, js = torch_to_jax_params("v2", pt_m.state_dict(), j_cfg)
+
+        idx_a_pt, idx_b_pt = torch.from_numpy(base), torch.from_numpy(alt)
+        tgt_pt, tgt_mut_pt = torch.from_numpy(tgt), torch.from_numpy(tgt_mut_eos)
+        idx_a_j, idx_b_j = jnp.asarray(base, dtype=jnp.int32), jnp.asarray(alt, dtype=jnp.int32)
+        tgt_j, tgt_mut_j = jnp.asarray(tgt, dtype=jnp.int32), jnp.asarray(tgt_mut_eos, dtype=jnp.int32)
+
+        with torch.no_grad():
+            pt_la, pt_tot_a, pt_ml_a, _ = pt_m(idx_a_pt, tgt_pt, use_mtp=True)
+            pt_lb, _, _, _ = pt_m(idx_b_pt, tgt_pt, use_mtp=True)
+            _, pt_tot_m, pt_ml_m, _ = pt_m(idx_a_pt, tgt_mut_pt, use_mtp=True)
+
+        j_la, j_tot_a, j_ml_a, _ = apply_jax_model("v2", jp, js, j_cfg, idx_a_j, tgt_j, alpha=0.0, use_mtp=True)
+        j_lb, _, _, _ = apply_jax_model("v2", jp, js, j_cfg, idx_b_j, tgt_j, alpha=0.0, use_mtp=True)
+        _, j_tot_m, j_ml_m, _ = apply_jax_model("v2", jp, js, j_cfg, idx_a_j, tgt_mut_j, alpha=0.0, use_mtp=True)
+
+        # 1) Sıfır sızıntı (EOS sonrası doküman logitleri birebir 0.00 eşit olmalı!)
+        pt_leak = max(
+            (pt_la[0, 64:] - pt_lb[0, 64:]).abs().max().item(),
+            (pt_la[1, 86:] - pt_lb[1, 86:]).abs().max().item(),
+        )
+        j_leak = max(
+            float(jnp.max(jnp.abs(j_la[0, 64:] - j_lb[0, 64:]))),
+            float(jnp.max(jnp.abs(j_la[1, 86:] - j_lb[1, 86:]))),
+        )
+        # 2) EOS->yeni doküman hedefi kayıp maskesi kontrolü
+        pt_eos_loss_diff = abs(pt_ml_a.item() - pt_ml_m.item()) + abs(pt_tot_a.item() - pt_tot_m.item())
+        j_eos_loss_diff = abs(float(j_ml_a) - float(j_ml_m)) + abs(float(j_tot_a) - float(j_tot_m))
+        # 3) PyTorch vs JAX FP32 paritesi (eos_id=0 aktifken)
+        err_log = (pt_la - _to_torch(j_la)).abs().max().item()
+        err_tot = abs(pt_tot_a.item() - float(j_tot_a))
+
+        # 4) Kontrol: eos_id=None iken sızıntı gerçekten oluyor olmalı
+        j_cfg_off = JaxV2Config(**dict(kw, eos_id=None))
+        jo_a, _, _, _ = apply_jax_model("v2", jp, js, j_cfg_off, idx_a_j, targets=None, alpha=0.0, use_mtp=False)
+        jo_b, _, _, _ = apply_jax_model("v2", jp, js, j_cfg_off, idx_b_j, targets=None, alpha=0.0, use_mtp=False)
+        ctrl_leak = float(jnp.max(jnp.abs(jo_a[0, 64:] - jo_b[0, 64:])))
+
+        print(
+            f"  {label} | pt_leak={pt_leak:.1e} | jax_leak={j_leak:.1e} | eos_mask_diff={max(pt_eos_loss_diff, j_eos_loss_diff):.1e} | "
+            f"pt_vs_jax={err_log:.2e} (tot={err_tot:.2e}) | ctrl_no_eos_leak={ctrl_leak:.2e}"
+        )
+        assert pt_leak < 1e-6 and j_leak < 1e-6, f"EOS sonrası sızıntı tespit edildi ({label}): pt={pt_leak}, jax={j_leak}"
+        assert pt_eos_loss_diff < 1e-6 and j_eos_loss_diff < 1e-6, f"EOS hedef maskesi çalışmadı ({label})"
+        assert err_log < 1e-4 and err_tot < 1e-5, f"EOS PyTorch/JAX parite hatası ({label}): {err_log}, {err_tot}"
+        assert ctrl_leak > 1e-2, f"Kontrol (eos_id=None) sızıntı göstermedi ({label}): {ctrl_leak}"
+
+    print("\nTÜM JAX PARİTE, STREAMING CACHE, FP4 QAD, ROWWISE FP8, EOS FLUSH VE CHECKPOINT TESTLERİ BAŞARIYLA GEÇTİ!")
 
 
 if __name__ == "__main__":
@@ -845,3 +924,4 @@ if __name__ == "__main__":
     test_grad_checkpoint_and_long_jax()
     test_jax_fp4_qad_and_baking()
     test_jax_fp8_rowwise_training()
+    test_eos_document_flush_isolation()

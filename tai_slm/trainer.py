@@ -71,6 +71,7 @@ class TrainConfig:
     moe_bias_lr: float = 5e-3
     moe_bias_cooldown_frac: float = 0.10
     grad_checkpoint: bool = False
+    eos_id: Optional[int] = 0      # EOS byte ID'sinde doküman izolasyonu / context flush (None veya <0: kapalı)
     fp8: str = "auto"              # "auto" | "on" | "off" | "emulate"
     jax_devices: int = 0           # 0 -> otomatik (gcd(batch_size, n_avail)); >0 -> tam N cihaz (DP/FSDP)
     jax_sharding: str = "auto"     # "auto" (>=100M param FSDP, kucuk DP) | "dp" | "fsdp"
@@ -354,6 +355,7 @@ def train_torch(
             num_core_layers=tcfg.num_core_layers,
             num_global_layers=tcfg.num_global_layers,
             grad_checkpoint=tcfg.grad_checkpoint,
+            eos_id=tcfg.eos_id,
         )
     else:
         cfg = TAISLMConfig(
@@ -429,7 +431,8 @@ def train_torch(
         qk_tag = ", QK-Norm" if cfg.use_qk_norm else ""
         depth_tag = f", {cfg.num_core_layers}xCore/{cfg.num_global_layers}xGlob" if (cfg.num_core_layers != 1 or cfg.num_global_layers != 2) else ""
         ckpt_tag = ", GradCkpt" if cfg.grad_checkpoint else ""
-        print(f"Model        : TAI-SLM v2 (H-Net ratios={cfg.target_ratios}, M_cap={caps}, {seq_len}B ctx, T={cfg.num_loops} Loop, {conv_tag}ShortConv+SWA-{cfg.swa_window}, {gqa_tag}{qk_tag}{depth_tag}, {cfg.num_experts}E Top-{cfg.top_k}, {mtp_tag}{cmtp_hdr}, {norm_tag}, {ffn_tag}{ckpt_tag})")
+        eos_tag = f", DocFlush(eos={cfg.eos_id})" if getattr(cfg, "eos_id", None) is not None else ""
+        print(f"Model        : TAI-SLM v2 (H-Net ratios={cfg.target_ratios}, M_cap={caps}, {seq_len}B ctx, T={cfg.num_loops} Loop, {conv_tag}ShortConv+SWA-{cfg.swa_window}, {gqa_tag}{qk_tag}{depth_tag}, {cfg.num_experts}E Top-{cfg.top_k}, {mtp_tag}{cmtp_hdr}, {norm_tag}, {ffn_tag}{ckpt_tag}{eos_tag})")
     else:
         print(f"Model        : TAI-SLM v1.1 ({tcfg.patch_size}B BLT, {seq_len}B ctx, T={cfg.num_loops} Loop, 2xShortConv+SWA, {cfg.num_experts}E Top-{cfg.top_k}, Byte-MTP)")
     print(f"Eğitim Param : {params_after / 1e6:.2f}M (Muon: {n_muon/1e6:.2f}M @ 4B/p | AdamW: {n_adam/1e6:.2f}M @ 8B/p) | BF16: {mb_after:.2f} MB")
@@ -935,6 +938,7 @@ def train_jax(
             num_core_layers=tcfg.num_core_layers,
             num_global_layers=tcfg.num_global_layers,
             grad_checkpoint=tcfg.grad_checkpoint,
+            eos_id=tcfg.eos_id,
         )
     else:
         cfg_in = JaxV1Config(
@@ -1106,7 +1110,8 @@ def train_jax(
         qk_tag = ", QK-Norm" if cfg.use_qk_norm else ""
         depth_tag = f", {cfg.num_core_layers}xCore/{cfg.num_global_layers}xGlob" if (cfg.num_core_layers != 1 or cfg.num_global_layers != 2) else ""
         ckpt_tag = ", GradCkpt" if cfg.grad_checkpoint else ""
-        print(f"Model        : TAI-SLM v2 JAX (H-Net ratios={cfg.target_ratios}, M_cap={caps}, seq={seq_len}, T={cfg.num_loops} Loop, {conv_tag}ShortConv+SWA-{cfg.swa_window}, {gqa_tag}{qk_tag}{depth_tag}, {cfg.num_experts}E Top-{cfg.top_k}, {mtp_tag}{cmtp_hdr}, {norm_tag}, {ffn_tag}{ckpt_tag})")
+        eos_tag = f", DocFlush(eos={cfg.eos_id})" if getattr(cfg, "eos_id", None) is not None else ""
+        print(f"Model        : TAI-SLM v2 JAX (H-Net ratios={cfg.target_ratios}, M_cap={caps}, seq={seq_len}, T={cfg.num_loops} Loop, {conv_tag}ShortConv+SWA-{cfg.swa_window}, {gqa_tag}{qk_tag}{depth_tag}, {cfg.num_experts}E Top-{cfg.top_k}, {mtp_tag}{cmtp_hdr}, {norm_tag}, {ffn_tag}{ckpt_tag}{eos_tag})")
     else:
         print(f"Model        : TAI-SLM v1.1 JAX ({cfg.patch_size}B BLT, seq={seq_len}, T={cfg.num_loops} Loop, {cfg.num_experts}E Top-{cfg.top_k})")
     print(f"Eğitim Param : {params_before/1e6:.2f}M (Muon: {n_muon/1e6:.2f}M @ 4B/p | AdamW: {n_adam/1e6:.2f}M @ 8B/p) | BF16: {mb_before:.2f} MB")

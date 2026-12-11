@@ -272,7 +272,7 @@ class HeadWiseGatedAttention(nn.Module):
         c_all, s_all = build_rope_cache(length, self.head_dim, base=self.rope_theta, device=device)
         return c_all.to(dtype=self.rope_cos.dtype), s_all.to(dtype=self.rope_sin.dtype)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, attn_mask: torch.Tensor = None) -> torch.Tensor:
         B, S, _ = x.shape
         q_w = self.q_norm.weight if self.q_norm is not None else None
         k_w = self.k_norm.weight if self.k_norm is not None else None
@@ -282,7 +282,9 @@ class HeadWiseGatedAttention(nn.Module):
             self.n_heads, self.n_kv_heads, partial_ratio=self.partial_ratio, eps=1e-6,
         )
 
-        if self.swa_mask is not None:
+        if attn_mask is not None:
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, enable_gqa=self.use_gqa)
+        elif self.swa_mask is not None:
             if S <= self.window_size:
                 out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=self.use_gqa)
             elif x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and self.head_dim >= 16 and S >= 128 and (S % 64 == 0):
@@ -484,9 +486,22 @@ class GatedShortConvLayer(nn.Module):
             return c
         return self.conv_w.flip(1).transpose(0, 1).float().unsqueeze(0)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, doc_id: torch.Tensor = None) -> torch.Tensor:
         v, gate = self.in_proj(x).chunk(2, dim=-1)
-        y = triton_gated_shortconv(v, gate, self.conv_w)
+        if doc_id is None:
+            y = triton_gated_shortconv(v, gate, self.conv_w)
+            return self.out_proj(y)
+        B, S, D = v.shape
+        K = self.conv_w.size(1)
+        vf = v.float()
+        wf = self.conv_w.float()
+        v_pad = F.pad(vf, (0, 0, K - 1, 0))
+        d_pad = F.pad(doc_id, (K - 1, 0), value=-1)
+        acc = vf * wf[:, 0].view(1, 1, D)
+        for j in range(1, K):
+            same = (d_pad[:, K - 1 - j : K - 1 - j + S] == doc_id).to(vf.dtype).unsqueeze(-1)
+            acc = acc + (v_pad[:, K - 1 - j : K - 1 - j + S, :] * same) * wf[:, j].view(1, 1, D)
+        y = (acc * F.silu(gate.float())).to(v.dtype)
         return self.out_proj(y)
 
     @torch.no_grad()
@@ -761,8 +776,8 @@ class GlobalSandwichBlock(nn.Module):
         self.ffn = FoldableFFN(d_model, d_ff, foldable=foldable_ffn)
         self.post_norm2 = RMSNorm(d_model) if use_post_norm else nn.Identity()
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.post_norm1(self.attn(self.pre_norm1(x)))
+    def forward(self, x: torch.Tensor, attn_mask: torch.Tensor = None) -> torch.Tensor:
+        x = x + self.post_norm1(self.attn(self.pre_norm1(x), attn_mask=attn_mask))
         x = x + self.post_norm2(self.ffn(self.pre_norm2(x)))
         return x
 
@@ -839,15 +854,16 @@ class LoopedCoreBlock(nn.Module):
 
     def forward(self, x: torch.Tensor, step_emb: torch.Tensor,
                 prev_state: torch.Tensor = None, prev_probs: torch.Tensor = None,
-                valid_mask: torch.Tensor = None):
+                valid_mask: torch.Tensor = None,
+                doc_id: torch.Tensor = None, attn_mask: torch.Tensor = None):
         if prev_state is not None and self.cross_pass_gate is not None:
             g_msg = torch.sigmoid(self.cross_pass_gate(torch.cat([x, prev_state], dim=-1)).float()).to(x.dtype)
             x = x + 0.25 * g_msg * prev_state
 
-        x = x + self.n_c1_out(self.conv1(self.n_c1_in(x + step_emb)))
+        x = x + self.n_c1_out(self.conv1(self.n_c1_in(x + step_emb), doc_id=doc_id))
         if self.conv2 is not None:
-            x = x + self.n_c2_out(self.conv2(self.n_c2_in(x)))
-        x = x + self.n_swa_out(self.swa(self.n_swa_in(x)))
+            x = x + self.n_c2_out(self.conv2(self.n_c2_in(x), doc_id=doc_id))
+        x = x + self.n_swa_out(self.swa(self.n_swa_in(x), attn_mask=attn_mask))
 
         moe_out, cur_probs = self.moe(self.n_moe_in(x), step_emb, prev_probs=prev_probs, valid_mask=valid_mask)
         x = x + self.n_moe_out(moe_out)

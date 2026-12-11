@@ -60,6 +60,7 @@ class TAISLMv2Config:
     num_core_layers: int = 1
     num_global_layers: int = 2
     grad_checkpoint: bool = False
+    eos_id: int = None
 
     def __post_init__(self):
         if isinstance(self.target_ratios, str):
@@ -83,6 +84,12 @@ class TAISLMv2Config:
         assert self.num_global_layers >= 2 and self.num_global_layers % 2 == 0, (
             "num_global_layers >= 2 ve çift sayı olmalı"
         )
+        if self.eos_id is not None:
+            self.eos_id = int(self.eos_id)
+            if self.eos_id < 0:
+                self.eos_id = None
+            else:
+                assert 0 <= self.eos_id < self.vocab_size, f"eos_id [0, {self.vocab_size}) aralığında olmalı"
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -99,8 +106,8 @@ class LocalConvBlock(nn.Module):
         self.n2 = RMSNorm(d_model)
         self.ffn = FoldableFFN(d_model, d_model * 2, foldable=foldable_ffn)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.conv(self.n1(x))
+    def forward(self, x: torch.Tensor, doc_id: torch.Tensor = None) -> torch.Tensor:
+        x = x + self.conv(self.n1(x), doc_id=doc_id)
         x = x + self.ffn(self.n2(x))
         return x
 
@@ -229,11 +236,27 @@ class GlobalBackbone(nn.Module):
         z: torch.Tensor,
         valid_mask: torch.Tensor = None,
         return_loop_probs: bool = False,
+        doc_id: torch.Tensor = None,
     ):
         use_ckpt = self.grad_checkpoint and self.training and torch.is_grad_enabled()
+        global_mask = None
+        swa_mask = None
+        if doc_id is not None:
+            S = z.size(1)
+            pos = torch.arange(S, device=z.device)
+            causal = pos[:, None] >= pos[None, :]
+            same_doc = doc_id[:, :, None] == doc_id[:, None, :]
+            global_mask = (causal.unsqueeze(0) & same_doc).unsqueeze(1)
+            swa_w = self.core.swa.window_size
+            if swa_w is not None and swa_w < S:
+                swa_win = (pos[:, None] - pos[None, :]) < swa_w
+                swa_mask = (causal.unsqueeze(0) & swa_win.unsqueeze(0) & same_doc).unsqueeze(1)
+            else:
+                swa_mask = global_mask
+
         g = z
         for blk in self.all_preludes:
-            g = torch_ckpt(blk, g, use_reentrant=False) if use_ckpt else blk(g)
+            g = torch_ckpt(blk, g, global_mask, use_reentrant=False) if use_ckpt else blk(g, attn_mask=global_mask)
 
         cores = self.all_cores
         prev_states = [None] * len(cores)
@@ -245,12 +268,13 @@ class GlobalBackbone(nn.Module):
                 g_in = g
                 if use_ckpt:
                     g, cur_probs = torch_ckpt(
-                        core_blk, g, s_emb, prev_states[c_idx], prev_probs_list[c_idx], valid_mask,
+                        core_blk, g, s_emb, prev_states[c_idx], prev_probs_list[c_idx], valid_mask, doc_id, swa_mask,
                         use_reentrant=False,
                     )
                 else:
                     g, cur_probs = core_blk(
-                        g, s_emb, prev_state=prev_states[c_idx], prev_probs=prev_probs_list[c_idx], valid_mask=valid_mask
+                        g, s_emb, prev_state=prev_states[c_idx], prev_probs=prev_probs_list[c_idx],
+                        valid_mask=valid_mask, doc_id=doc_id, attn_mask=swa_mask,
                     )
                 prev_states[c_idx] = g_in
                 prev_probs_list[c_idx] = cur_probs
@@ -263,7 +287,7 @@ class GlobalBackbone(nn.Module):
                     loop_probs.append(mean_p.cpu())
 
         for blk in self.all_postludes:
-            g = torch_ckpt(blk, g, use_reentrant=False) if use_ckpt else blk(g)
+            g = torch_ckpt(blk, g, global_mask, use_reentrant=False) if use_ckpt else blk(g, attn_mask=global_mask)
         g = self.global_out_norm(g)
         zero_ratio = z.new_zeros((), dtype=torch.float32)
         return g, zero_ratio, loop_probs
@@ -415,6 +439,7 @@ class HNetStage(nn.Module):
         valid_mask: torch.Tensor = None,
         return_loop_probs: bool = False,
         return_chunk_info: bool = False,
+        doc_id: torch.Tensor = None,
     ):
         B, L, _ = x.shape
         use_ckpt = self.grad_checkpoint and self.training and torch.is_grad_enabled()
@@ -422,10 +447,18 @@ class HNetStage(nn.Module):
         # 1) Lokal nedensel konvolüsyon kodlayıcı
         h = x
         for blk in self.enc_blocks:
-            h = torch_ckpt(blk, h, use_reentrant=False) if use_ckpt else blk(h)
+            h = torch_ckpt(blk, h, doc_id, use_reentrant=False) if use_ckpt else blk(h, doc_id=doc_id)
 
-        # 2) Kosinüs sınır tahmini
+        # 2) Kosinüs sınır tahmini + EOS doküman başı zorunlu sınır (p=1.0 -> Causal EMA %100 sıfırlanır)
         p, b = self.chunk_router(h)
+        if doc_id is not None:
+            doc_start = torch.ones((B, L), device=h.device, dtype=torch.bool)
+            if L > 1:
+                doc_start[:, 1:] = doc_id[:, 1:] != doc_id[:, :-1]
+            if valid_mask is not None:
+                doc_start = doc_start & valid_mask
+            p = torch.where(doc_start, torch.ones_like(p), p)
+            b = b | doc_start
         if valid_mask is not None:
             b = b & valid_mask
 
@@ -447,10 +480,16 @@ class HNetStage(nn.Module):
         p_packed = p_buf[:, :cur_cap]
 
         inner_valid_mask = torch.arange(cur_cap, device=h.device, dtype=torch.int64).unsqueeze(0) < M_b.unsqueeze(1)
+        if doc_id is not None:
+            doc_buf = torch.zeros((B, cur_cap + 1), device=h.device, dtype=torch.int32)
+            doc_buf = doc_buf.scatter(1, dst, doc_id.to(torch.int32))
+            inner_doc_id = doc_buf[:, :cur_cap]
+        else:
+            inner_doc_id = None
 
         # 4) İç kademe veya Global Backbone
         o_inner, inner_ratio_loss, loop_probs = self.inner(
-            z_packed, valid_mask=inner_valid_mask, return_loop_probs=return_loop_probs
+            z_packed, valid_mask=inner_valid_mask, return_loop_probs=return_loop_probs, doc_id=inner_doc_id
         )
 
         # 5) Causal EMA Smoothing Scan + gather öncesi projeksiyon + Zero-Sync Gather + STE Upsampling
@@ -466,7 +505,7 @@ class HNetStage(nn.Module):
         # 6) Lokal nedensel konvolüsyon çözücü
         dec_h = dec_in
         for blk in self.dec_blocks:
-            dec_h = torch_ckpt(blk, dec_h, use_reentrant=False) if use_ckpt else blk(dec_h)
+            dec_h = torch_ckpt(blk, dec_h, doc_id, use_reentrant=False) if use_ckpt else blk(dec_h, doc_id=doc_id)
 
         # 7) H-Net ratio_loss (gerçek sınır oranı F vs yumuşak olasılık G)
         N = self.target_ratio
@@ -873,6 +912,19 @@ class TAISLMv2(nn.Module):
         return_loop_probs: bool = False,
         return_logits: bool = True,
     ):
+        B, L = idx.shape
+        eos_id = getattr(self.config, "eos_id", None)
+        if eos_id is not None:
+            is_eos = idx == eos_id
+            doc_start = torch.ones((B, L), device=idx.device, dtype=torch.int32)
+            if L > 1:
+                doc_start[:, 1:] = is_eos[:, :-1].to(torch.int32)
+            doc_id = torch.cumsum(doc_start, dim=1, dtype=torch.int32)
+            tgt_doc_id = doc_id + is_eos.to(torch.int32)
+        else:
+            doc_id = None
+            tgt_doc_id = None
+
         h = self.byte_emb(idx)
         need_chunk_mtp = (
             (targets is not None)
@@ -882,12 +934,12 @@ class TAISLMv2(nn.Module):
         )
         if need_chunk_mtp:
             dec_h, ratio_loss, loop_probs, chunk_info = self.stage(
-                h, valid_mask=None, return_loop_probs=return_loop_probs, return_chunk_info=True
+                h, valid_mask=None, return_loop_probs=return_loop_probs, return_chunk_info=True, doc_id=doc_id
             )
             o_inner, dst, cur_cap = chunk_info
         else:
             dec_h, ratio_loss, loop_probs = self.stage(
-                h, valid_mask=None, return_loop_probs=return_loop_probs, return_chunk_info=False
+                h, valid_mask=None, return_loop_probs=return_loop_probs, return_chunk_info=False, doc_id=doc_id
             )
         dec_norm = self.out_norm(dec_h)
 
@@ -895,17 +947,23 @@ class TAISLMv2(nn.Module):
         loss = None
         main_loss = None
         if targets is not None:
+            if doc_id is not None:
+                main_targets = torch.where(tgt_doc_id == doc_id, targets, targets.new_full((), -100))
+                main_ig = -100
+            else:
+                main_targets = targets
+                main_ig = None
             if return_logits:
                 logits = self.lm_head(dec_norm)
-                main_loss = F.cross_entropy(logits.reshape(-1, self.vocab_size), targets.reshape(-1))
+                main_loss = F.cross_entropy(logits.reshape(-1, self.vocab_size), main_targets.reshape(-1), ignore_index=-100)
             else:
                 main_loss = chunked_linear_cross_entropy(
                     dec_norm.reshape(-1, self.d_local),
                     self.lm_head.weight,
-                    targets.reshape(-1),
+                    main_targets.reshape(-1),
                     chunk_size=2048,
                     k_per_row=1,
-                    ignore_index=None,
+                    ignore_index=main_ig,
                 )
             loss = main_loss + self.ratio_loss_weight * ratio_loss
 
@@ -914,23 +972,35 @@ class TAISLMv2(nn.Module):
                 for k_idx, proj in enumerate(self.mtp_projs):
                     shift = k_idx + 1
                     mtp_h = mtp_h + proj(mtp_h)
+                    t_shift = targets[:, shift:]
+                    if doc_id is not None:
+                        t_shift = torch.where(tgt_doc_id[:, shift:] == doc_id[:, :-shift], t_shift, t_shift.new_full((), -100))
                     mtp_l = chunked_linear_cross_entropy(
                         mtp_h[:, :-shift, :].reshape(-1, self.d_local),
                         self.lm_head.weight,
-                        targets[:, shift:].reshape(-1),
+                        t_shift.reshape(-1),
                         chunk_size=2048,
                         k_per_row=1,
-                        ignore_index=None,
+                        ignore_index=main_ig,
                     )
                     loss = loss + (0.25 / len(self.mtp_projs)) * mtp_l
 
             if need_chunk_mtp:
-                B, L = idx.shape
                 K = self.chunk_mtp_bytes
                 y_full = torch.cat([idx, targets[:, -1:]], dim=1)  # (B, L + 1) = x_0..x_L
                 pad_ig = torch.full((B, K), -100, device=idx.device, dtype=torch.long)
                 y_ext = torch.cat([y_full, pad_ig], dim=1)         # (B, L + 1 + K)
                 byte_windows = y_ext[:, : L + K - 1].unfold(1, K, 1)  # sıfır kopya view: (B, L, K)
+                if doc_id is not None:
+                    y_doc_full = torch.cat([doc_id, tgt_doc_id[:, -1:]], dim=1)
+                    y_doc_ext = torch.cat([y_doc_full, torch.full((B, K), -1, device=idx.device, dtype=torch.int32)], dim=1)
+                    win_doc = y_doc_ext[:, : L + K - 1].unfold(1, K, 1)
+                    byte_windows = torch.where(win_doc == doc_id.unsqueeze(-1), byte_windows, byte_windows.new_full((), -100))
+                    doc_buf = torch.zeros((B, cur_cap + 1), device=idx.device, dtype=torch.int32)
+                    doc_buf = doc_buf.scatter(1, dst, doc_id)
+                    c_doc_id = doc_buf[:, :cur_cap]
+                else:
+                    c_doc_id = None
 
                 tgt_buf = torch.full((B, cur_cap + 1, K), -100, device=idx.device, dtype=torch.long)
                 tgt_buf = tgt_buf.scatter(1, dst.unsqueeze(-1).expand(-1, -1, K), byte_windows)
@@ -945,10 +1015,14 @@ class TAISLMv2(nn.Module):
                     if cur_cap <= shift:
                         break
                     c_h = c_h + proj(c_h)
+                    ct_s = chunk_targets[:, shift:, :]
+                    if c_doc_id is not None:
+                        same_c = (c_doc_id[:, shift:] == c_doc_id[:, :-shift]) & (c_doc_id[:, :-shift] > 0)
+                        ct_s = torch.where(same_c.unsqueeze(-1), ct_s, ct_s.new_full((), -100))
                     cmtp_h = chunked_linear_cross_entropy(
                         c_h[:, :-shift, :].reshape(-1, d_c),
                         self.chunk_mtp_head.weight,
-                        chunk_targets[:, shift:, :].reshape(-1, K),
+                        ct_s.reshape(-1, K),
                         chunk_size=512,
                         k_per_row=K,
                         ignore_index=-100,
